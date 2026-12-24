@@ -1,0 +1,143 @@
+# Builds, boot-tests and publishes the kiln-init that kiln pins (spec §8.1): static musl binaries
+# for x86_64 and aarch64, version INIT_VERSION (kiln-image's crate version).
+#
+# Pull requests that change this file, and manual runs without `publish`: build and boot-test only.
+# A manual run on main with `publish` set also makes the GitHub release kiln-init-<version> and
+# pushes ghcr.io/<owner>/kiln-init:<version>-<arch>, then prints the entries for
+# kiln_image::artifacts::PINS, to commit in a pull request (docs/testing.md, "Releasing kiln-init").
+# A version is published once: the workflow refuses one that already has a release.
+#
+# Hosted arm64 runners have no KVM: boot-test the aarch64 binary in Lima before publishing.
+name: kiln-init
+on:
+  pull_request:
+    paths: [".github/workflows/kiln-init.yml", "scripts/init-pins.sh"]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish the release and the ghcr.io artifacts (main only)"
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: kiln-init-${{ github.ref }}
+env:
+  # What the released binaries are built with; the boot suite below runs them.
+  TOOLCHAIN: 1.99.0
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.TOOLCHAIN }}
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+      - name: Build kiln-init for x86_64 and aarch64
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "kiln-image").version')
+          mkdir -p dist
+          for arch in x86_64 aarch64; do
+            cargo build --locked --release --target "$arch-unknown-linux-musl" -p kiln-init
+            bin=dist/kiln-init-$version-$arch
+            cp "target/$arch-unknown-linux-musl/release/kiln-init" "$bin"
+            file "$bin" | tee /dev/stderr | grep -q static
+          done
+          (cd dist && sha256sum kiln-init-* > SHA256SUMS && cat SHA256SUMS)
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Allow KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: sudo apt-get update && sudo apt-get install -y busybox-static flex bison bc libelf-dev libssl-dev passt nftables
+      - name: Find the pinned vmkit
+        id: vmkit
+        run: |
+          vmkit=$(cargo metadata --locked --format-version 1 | jq -c '.packages[] | select(.name == "vmkit")')
+          echo "dir=$(dirname "$(jq -r .manifest_path <<<"$vmkit")")" >> "$GITHUB_OUTPUT"
+          echo "rev=$(jq -r .source <<<"$vmkit" | sed 's/.*#//')" >> "$GITHUB_OUTPUT"
+      - run: '"${{ steps.vmkit.outputs.dir }}/scripts/install-vmms.sh" "$HOME/.local/bin"'
+      - uses: actions/cache@v4
+        with:
+          path: out/vmlinux-*-x86_64
+          key: vmkit-kernel-x86_64-${{ steps.vmkit.outputs.rev }}
+      - name: Build vmkit's kernel (cached per vmkit revision)
+        run: ls out/vmlinux-*-x86_64 2>/dev/null || "${{ steps.vmkit.outputs.dir }}/kernels/build.sh" x86_64 out
+      - name: vmkit's sandbox helper and its AppArmor profile
+        run: |
+          cargo build --locked --manifest-path "${{ steps.vmkit.outputs.dir }}/Cargo.toml" --bin vmkit-sandbox --target-dir target
+          "${{ steps.vmkit.outputs.dir }}/scripts/install-apparmor.sh" "$PWD/target/debug/vmkit-sandbox"
+      - name: Host addresses the egress case contrasts (link-local and private, on lo)
+        run: sudo ip addr add 169.254.77.1/32 dev lo && sudo ip addr add 10.250.0.1/32 dev lo
+      # The mixed-version cases, which need a kiln-init of protocol version 2, run in ci.yml.
+      - name: Boot-test the x86_64 binary on both VMMs
+        run: |
+          export PATH="$HOME/.local/bin:$PATH" KILN_TEST_NET=1
+          threads=$(( $(nproc) > 1 ? $(nproc) / 2 : 1 ))
+          scripts/boot-tests.sh out/vmlinux-*-x86_64 -- --test-threads=$threads
+          # boot-tests.sh builds kiln-init too: it must have tested the binary in dist.
+          cmp target/x86_64-unknown-linux-musl/release/kiln-init "dist/kiln-init-$VERSION-x86_64"
+      - run: scripts/init-pins.sh "$VERSION" dist | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kiln-init
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: kiln-init
+          path: dist
+      - run: cd dist && sha256sum --check SHA256SUMS
+      - name: Find the version, and refuse one already released
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bin=$(cd dist && ls kiln-init-*-x86_64)
+          version=${bin#kiln-init-}
+          version=${version%-x86_64}
+          if gh release view "kiln-init-$version" >/dev/null 2>&1; then
+            echo "::error::kiln-init-$version is already released: bump kiln-image's version"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: oras-project/setup-oras@v1
+      - name: OCI artifacts on ghcr.io
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          echo "$GH_TOKEN" | oras login ghcr.io -u "$ACTOR" --password-stdin
+          cd dist
+          for arch in x86_64 aarch64; do
+            oras push "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/kiln-init:$VERSION-$arch" \
+              --artifact-type application/vnd.kiln.init-binary.v1 \
+              "kiln-init-$VERSION-$arch:application/vnd.kiln.init-binary.v1.binary"
+          done
+      # Last: a release means the version is out, and a failed push above can be run again.
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "kiln-init-$VERSION" dist/kiln-init-* dist/SHA256SUMS --target "$GITHUB_SHA" \
+            --title "kiln-init $VERSION" --notes "The static kiln-init binaries that kiln $VERSION pins."
+      - run: scripts/init-pins.sh "$VERSION" dist | tee -a "$GITHUB_STEP_SUMMARY"

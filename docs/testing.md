@@ -30,6 +30,17 @@ CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --t
 
 The binary is `target/<target>/release/kiln-init`; pass it to `kiln run --init PATH --allow-custom-init`.
 
+### Releasing kiln-init
+
+`kiln run` boots the `kiln-init` whose digest is compiled in, so a release takes two pull requests' worth of steps:
+
+1. Boot-test the aarch64 binary in Lima (`scripts/boot-tests.sh`, below): hosted arm64 runners have no KVM. The workflow boot-tests x86_64 itself.
+2. Run the `kiln-init` workflow on `main` with `publish` set (`gh workflow run kiln-init.yml --ref main -f publish=true`). It publishes `kiln-init-<version>` as a GitHub release and at `ghcr.io/alfonsocampodonico/kiln-init`, where the version is kiln-image's.
+3. The first time only: make the `kiln-init` package public on ghcr.io, since `kiln` fetches it anonymously.
+4. Commit the entries the workflow prints to `PINS` in `crates/kiln-image/src/artifacts.rs`.
+
+Once a version is pinned, a change to `kiln-init` needs a new version: bump the crates, or `kiln run` keeps booting the released one.
+
 ## Boot tests
 
 The boot tests (`crates/kiln-run/tests/boot.rs`, on the same session code `kiln run` uses, and `crates/kiln/tests/run.rs` for the CLI) boot real guests through vmkit on both VMMs: exit codes, stdio, `-t`, shutdown and signals, users, many layers, scratch growth, networking and protocol abuse, including a hostile PID 1 (`crates/kiln-testguest`). They need Linux with KVM and the tools vmkit's own contract suite needs, which come with the vmkit revision kiln pins:
