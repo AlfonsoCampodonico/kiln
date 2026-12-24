@@ -89,8 +89,7 @@ pub const CUSTOM_PROFILE: &str = "custom";
 ///   `application/vnd.vmkit.kernel.v1.binary` layer (not its manifest; kiln fetches
 ///   the blob by digest). Images are converted with the kernel layer.
 /// - **kiln-init:** kiln's own releases, `name: "kiln-init"`, `version: INIT_VERSION`,
-///   from `INIT_REPOSITORY`; the release workflow prints the entries. None yet: until
-///   then `kiln run` needs `--init`.
+///   from `INIT_REPOSITORY`; the release workflow prints the entries.
 pub const PINS: &[Pin] = &[
     Pin {
         kind: ArtifactKind::Kernel,
@@ -109,6 +108,24 @@ pub const PINS: &[Pin] = &[
         repository: KERNEL_REPOSITORY,
         digest: "sha256:a11bd39ddca13b1ee9c756abc6d6af0237085e9b53bb67c760cea30f668ec7ad",
         size: 27597048,
+    },
+    Pin {
+        kind: ArtifactKind::Init,
+        name: "kiln-init",
+        version: "0.1.0",
+        arch: "arm64",
+        repository: INIT_REPOSITORY,
+        digest: "sha256:1afd97221a03b4f07c68cea4dfca9f674c6731b2421900d866622c871a16767f",
+        size: 1809408,
+    },
+    Pin {
+        kind: ArtifactKind::Init,
+        name: "kiln-init",
+        version: "0.1.0",
+        arch: "amd64",
+        repository: INIT_REPOSITORY,
+        digest: "sha256:d487d4e626c4fbbdaa8b164f464e822cc915668f7a045d0ebf5639d972c2ade4",
+        size: 1768512,
     },
 ];
 

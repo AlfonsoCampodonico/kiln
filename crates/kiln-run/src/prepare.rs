@@ -9,8 +9,8 @@
 //!   `--allow-custom-init`). An image's own init layer never boots: it is replaced,
 //!   with a warning when it differs.
 //!
-//! The table ([`kiln_image::artifacts::PINS`]) pins vmkit's `base` kernels; no
-//! kiln-init is released yet (M3c), so until then `--init` is needed.
+//! The table ([`kiln_image::artifacts::PINS`]) pins vmkit's `base` kernels
+//! and the `kiln-init` released for this version.
 
 use std::path::{Path, PathBuf};
 
@@ -324,7 +324,7 @@ pub fn prepare(
         (InitLayer::Stored(store.blob_path(&d)), d, None)
     } else {
         return Err(Error::refused(format!(
-            "this kiln has no pinned kiln-init for {arch} (none has been released yet); \
+            "this kiln has no pinned kiln-init for {arch}; \
              pass --init PATH --allow-custom-init"
         )));
     };

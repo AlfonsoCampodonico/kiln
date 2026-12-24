@@ -9,7 +9,7 @@ kiln's tests come in tiers. The default tier runs anywhere and needs no network;
 | Kernel | `KILN_KERNEL_TESTS=1 cargo test -p kiln-erofs --test kernel`, then `KILN_KERNEL_TESTS=1 scripts/run-root-test.sh kernel` | Linux, `erofs-utils`, root for the mount cases | `fsck.erofs` accepts every image; the kernel's erofs mount matches kiln's reader; overlay over the layers equals the squash |
 | Oracle | `KILN_ORACLE=<binary> scripts/run-root-test.sh oracle` | Linux, root, Go to build `tools/oracle` | The tree kiln's layers produce under overlayfs matches containerd's applier (`archive.Apply`) for the same tars |
 | Registries | `KILN_TEST_REGISTRIES=localhost:5000,localhost:5001 cargo test -p kiln-image --test registries` | Real registries (CI uses `registry:3` and zot) | Convert, push and pull against real registry implementations |
-| Pinned kernel | `KILN_TEST_NETWORK=1 cargo test -p kiln --test cli pinned_boot_layers_are_fetched_from_the_registry` | Internet | The pinned kernel is fetched from ghcr.io by digest |
+| Pinned kernel and kiln-init | `KILN_TEST_NETWORK=1 cargo test -p kiln --test cli pinned_boot_layers_are_fetched_from_the_registry` | Internet | The pinned kernel and kiln-init are fetched from ghcr.io by digest |
 | Docker Hub | `KILN_TEST_DOCKERHUB=1 cargo test --release -p kiln-image --test dockerhub` | Internet, optionally Docker Hub credentials | Converting real Docker Hub images (nightly in `.github/workflows/dockerhub.yml`) |
 | Boot | `scripts/boot-tests.sh <kernel>` (below) | Linux with KVM, the VMMs, vmkit's sandbox helper | Real guests on both VMMs |
 

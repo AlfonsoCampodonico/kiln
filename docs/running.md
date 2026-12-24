@@ -3,13 +3,12 @@
 `kiln run IMAGE [CMD...]` boots a kiln image in a microVM on Linux with KVM and runs its command (or `CMD`, which replaces the image's cmd; the entrypoint stays), as `docker run` would. On macOS it prints how to use the Lima VM (below) and exits 125.
 
 ```bash
-K="--init kiln-init --allow-custom-init"        # until kiln pins a released kiln-init (see "What boots")
-kiln run $K alpine:3 -- sh -c 'echo hello'      # exit code, stdout and stderr as with docker run
-echo hi | kiln run $K -i alpine:3 -- cat        # -i relays stdin; without it stdin is at EOF
-kiln run $K -t -i alpine:3                      # a terminal: Ctrl-] q stops the guest, Ctrl-] k kills it
+kiln run alpine:3 -- sh -c 'echo hello'      # exit code, stdout and stderr as with docker run
+echo hi | kiln run -i alpine:3 -- cat        # -i relays stdin; without it stdin is at EOF
+kiln run -t -i alpine:3                      # a terminal: Ctrl-] q stops the guest, Ctrl-] k kills it
 ```
 
-`kiln-init` here is the path to a static `kiln-init` binary; [testing.md](testing.md#building-kiln-init) shows how to build one.
+To boot a `kiln-init` of your own, pass `--init PATH --allow-custom-init`; [testing.md](testing.md#building-kiln-init) shows how to build one.
 
 ## What a run does
 
@@ -71,7 +70,7 @@ kiln compiles in a table of the kernels (vmkit's releases) and kiln-init binarie
 
 - `kiln convert` adds a kernel layer and an init layer for each one the table pins for the image's architecture, fetched once by digest. `kiln inspect` shows them on its `boot:` line; without them the image is provisional, and convert says what `kiln run` will need.
 - `kiln run` boots an image's kernel layer only when it is the pinned one for the profile and version its config names, and always replaces the image's init layer with the pinned kiln-init's. Neither needs the network once fetched, and `kiln gc` keeps them. An image's own init layer never boots.
-- The table pins vmkit's `kernels-6.18.54` release (profile `base`, arm64 and amd64, from `ghcr.io/alfonsocampodonico/vmkit-kernels/base`) and no kiln-init yet: until one is released, `--init PATH --allow-custom-init` names it. The kernel is fetched anonymously from ghcr.io (with your Docker credentials only if it demands them).
+- The table pins vmkit's `kernels-6.18.54` release (profile `base`, arm64 and amd64, from `ghcr.io/alfonsocampodonico/vmkit-kernels/base`) and kiln's `kiln-init-0.1.0` release (arm64 and amd64, from `ghcr.io/alfonsocampodonico/kiln-init`). Both are fetched anonymously from ghcr.io (with your Docker credentials only if it demands them).
 - Offline, or behind an HTTPS proxy (kiln's registry client does not use one), `kiln convert --boot-layers none` makes a provisional image without boot layers, which `kiln run` boots with `--kernel PATH --allow-custom-kernel` (kiln-init comes from the pin, or `--init`, as for any image). An image converted before the kernel was pinned has no kernel layer either: convert it again, or boot another kernel with `--kernel PATH --allow-custom-kernel`.
 - Custom kernels and inits are warned about and recorded in the run's `run.json`.
 
@@ -89,8 +88,8 @@ kiln compiles in a table of the kernels (vmkit's releases) and kiln-init binarie
 ```bash
 limactl start --name kiln lima/kiln.yaml
 kiln convert php:8.4-cli                                         # on the Mac
-limactl shell kiln kiln run $K php:8.4-cli -- php -v             # in the VM
-limactl shell kiln kiln run $K --net -p 8080:8080 app:1          # then, on the Mac: curl localhost:8080
+limactl shell kiln kiln run php:8.4-cli -- php -v             # in the VM
+limactl shell kiln kiln run --net -p 8080:8080 app:1          # then, on the Mac: curl localhost:8080
 ```
 
 - The VM keeps its own store (Unix sockets and `flock` are not reliable on shared mounts). `KILN_IMPORT_FROM=/mnt/kiln-store` is set there, so `kiln run` first imports the image from the Mac's store when that store has it, copying only missing blobs and tagging it again every time: the latest convert on the Mac is what runs.
