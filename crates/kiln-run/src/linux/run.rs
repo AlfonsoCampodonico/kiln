@@ -75,6 +75,8 @@ pub fn net_spec(n: &NetOptions) -> NetSpec {
             .collect(),
         // vmkit leaves it off on a host without IPv6 (`vmkit::net::host_has_ipv6`).
         ipv6: true,
+        // The host's first resolver.
+        dns_host: None,
     }
 }
 

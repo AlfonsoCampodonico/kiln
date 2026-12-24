@@ -74,6 +74,8 @@ pub const KERNEL_PROFILE: &str = "base";
 pub const KERNEL_VERSION: &str = "6.18.54";
 /// Where vmkit publishes the `base` kernels (spec §8.2).
 pub const KERNEL_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/vmkit-kernels/base";
+/// Where kiln publishes `kiln-init` (`.github/workflows/kiln-init.yml`).
+pub const INIT_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/kiln-init";
 /// The `kiln-init` this build boots: the one released with it.
 pub const INIT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The profile of kernels the user supplies (`--kernel`); never pinned.
@@ -86,8 +88,9 @@ pub const CUSTOM_PROFILE: &str = "custom";
 ///   `x86_64`): the digest and size of its kernel blob, the artifact's
 ///   `application/vnd.vmkit.kernel.v1.binary` layer (not its manifest; kiln fetches
 ///   the blob by digest). Images are converted with the kernel layer.
-/// - **kiln-init:** kiln's own releases (milestone M3c), `name: "kiln-init"`,
-///   `version: INIT_VERSION`. None yet: until then `kiln run` needs `--init`.
+/// - **kiln-init:** kiln's own releases, `name: "kiln-init"`, `version: INIT_VERSION`,
+///   from `INIT_REPOSITORY`; the release workflow prints the entries. None yet: until
+///   then `kiln run` needs `--init`.
 pub const PINS: &[Pin] = &[
     Pin {
         kind: ArtifactKind::Kernel,
