@@ -664,13 +664,14 @@ fn egress_follows_each_step(backend: Backend) {
     let mut vm = BuildVm::start(&store(), spec).expect("boot the build VM");
     let gateway = kiln_run::config::GATEWAY;
     // `nc` ends the pipeline, so `$?` is its own exit status (or `timeout`'s 143
-    // if it hangs). DNS goes to the guest's resolver (the gateway) and straight to
-    // 1.1.1.1. Every probe is bounded (10 + 8 + 8 s, well under the step's 60 s), so
+    // if it hangs). Its stdin stays open for 2 s: 1.1.1.1 often drops a client that
+    // closes its sending side with the request, without answering. DNS goes to the
+    // guest's resolver (the gateway) and straight to 1.1.1.1. Every probe is bounded (10 + 8 + 8 s, well under the step's 60 s), so
     // a probe that hangs fails that probe instead of timing out the step, which
     // would kill the VM before the open probe could be retried. `t=` is each
     // probe's time in seconds, for diagnosis.
     let probe = format!(
-        "s=$(date +%s); printf 'HEAD / HTTP/1.0\\r\\n\\r\\n' | timeout 10 nc -w 5 1.1.1.1 80 > /dev/shm/rep 2>/dev/null; rc=$?; \
+        "s=$(date +%s); {{ printf 'HEAD / HTTP/1.0\\r\\n\\r\\n'; sleep 2; }} | timeout 10 nc -w 5 1.1.1.1 80 > /dev/shm/rep 2>/dev/null; rc=$?; \
          echo \"nc={{$rc}} head=[$(head -c 8 /dev/shm/rep)] t=$(($(date +%s) - s))\"; \
          s=$(date +%s); timeout 8 nslookup example.com {gateway} >/dev/null 2>&1; \
          echo \"dns={{$?}} t=$(($(date +%s) - s))\"; \
