@@ -673,14 +673,12 @@ fn a_provisional_image_needs_the_custom_kernel_flags() {
         .kiln()
         .args(["run", "--kernel"])
         .arg(&f.env.kernel)
-        .args(["--allow-custom-kernel", "busybox"])
+        .args(["--allow-custom-kernel", "--init"])
+        .arg(&f.env.init)
+        .arg("busybox")
         .finish();
     assert_eq!(code(&o), 125);
-    assert!(
-        text(&o.stderr).contains("no pinned kiln-init") && text(&o.stderr).contains("--allow-custom-init"),
-        "{}",
-        text(&o.stderr)
-    );
+    assert!(text(&o.stderr).contains("--allow-custom-init"), "{}", text(&o.stderr));
 }
 
 /// Tags `from` again as `tag` with boot layers: a kernel layer of `kernel` naming

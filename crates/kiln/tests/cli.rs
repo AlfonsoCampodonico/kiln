@@ -782,12 +782,12 @@ fn run_refuses_an_image_without_a_kernel_before_booting() {
 
 /// The real pinned fetch (spec §6.5, §8.1), from ghcr.io: only with
 /// KILN_TEST_NETWORK=1 (one CI job sets it), so the default tests need no network.
-/// The image gets the pinned kernel layer (no kiln-init is pinned yet), fetched
-/// anonymously by digest, and `kiln gc` keeps the kernel blob.
+/// The image gets the pinned kernel and kiln-init layers, fetched anonymously by
+/// digest, and `kiln gc` keeps both blobs.
 #[test]
 fn pinned_boot_layers_are_fetched_from_the_registry() {
     if std::env::var_os("KILN_TEST_NETWORK").is_none_or(|v| v != "1") {
-        eprintln!("skipped: KILN_TEST_NETWORK=1 fetches the pinned kernel from ghcr.io");
+        eprintln!("skipped: KILN_TEST_NETWORK=1 fetches the pinned kernel and kiln-init from ghcr.io");
         return;
     }
     let src = tempfile::tempdir().unwrap();
@@ -800,25 +800,30 @@ fn pinned_boot_layers_are_fetched_from_the_registry() {
         .arg(&path)
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "note: this kiln pins no kiln-init for arm64 yet, so the image has no kiln-init layer; \
-             `kiln run` needs --init for it",
-        ));
+        .stderr(predicate::str::contains("pins no").not());
     kiln(home.path())
         .args(["inspect", "app:latest"])
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "boot:       kernel base 6.18.54, no init layer (run it with --init)",
+            "boot:       kernel base 6.18.54, kiln-init 0.1.0",
         ));
-    let pin = kiln_image::artifacts::kernel_pin("base", "6.18.54", "arm64").unwrap();
-    let blob = home
-        .path()
-        .join("blobs/sha256")
-        .join(pin.digest.trim_start_matches("sha256:"));
-    assert_eq!(std::fs::metadata(&blob).unwrap().len(), pin.size);
+    let pins = [
+        kiln_image::artifacts::kernel_pin("base", "6.18.54", "arm64").unwrap(),
+        kiln_image::artifacts::init_pin("arm64").unwrap(),
+    ];
+    let blob = |pin: &kiln_image::artifacts::Pin| {
+        home.path()
+            .join("blobs/sha256")
+            .join(pin.digest.trim_start_matches("sha256:"))
+    };
+    for pin in pins {
+        assert_eq!(std::fs::metadata(blob(pin)).unwrap().len(), pin.size);
+    }
     kiln(home.path()).arg("gc").assert().success();
-    assert!(blob.exists(), "gc removed the pinned kernel");
+    for pin in pins {
+        assert!(blob(pin).exists(), "gc removed the pinned {}", pin.describe());
+    }
 }
 
 const FPM: &str = "usr/local/etc/php-fpm.d/www.conf";

@@ -6,7 +6,7 @@ The point is per-layer caching and dedupe for microVM root filesystems, a stable
 
 ## Status
 
-kiln is at milestone M3b. There are no releases yet; build from source.
+kiln is at milestone M3b. kiln itself has no releases yet; build it from source.
 
 | Area | Status |
 |---|---|
@@ -18,7 +18,7 @@ kiln is at milestone M3b. There are no releases yet; build from source.
 | `kiln run` on macOS | Through the Lima VM in `lima/kiln.yaml` (Apple M3 or later, macOS 15 or later) |
 | Networking (`--net`, `--egress`, `-p`) and persistent disks (`--persist`) | Works |
 | Pinned kernel | vmkit's `base` 6.18.54 for arm64 and amd64, added by `kiln convert` |
-| Pinned kiln-init | Not yet: no kiln-init release exists, so `kiln run` needs `--init PATH --allow-custom-init` |
+| Pinned kiln-init | 0.1.0 for arm64 and amd64, fetched by digest |
 | A containerd shim (`containerd-shim-kiln-v1`, RuntimeClass `kiln`) | v1: one container VM per pod at a time on the pod IP, logs, exit codes and stop; no exec or volumes yet ([kubernetes.md](docs/kubernetes.md)) |
 | `kiln build`, services in kiln-init | Designed in the [spec](docs/superpowers/specs/2026-09-30-kiln-design.md), not implemented |
 
@@ -42,14 +42,12 @@ kiln ls
 kiln gc
 ```
 
-Run one (Linux with KVM, Firecracker and vmkit's `vmkit-sandbox` helper installed; see [docs/running.md](docs/running.md)). Until a kiln-init is released, build one ([docs/testing.md](docs/testing.md#building-kiln-init)) and name it:
+Run one (Linux with KVM, Firecracker and vmkit's `vmkit-sandbox` helper installed; see [docs/running.md](docs/running.md)).
 
 ```bash
-# On an aarch64 host, use target/aarch64-unknown-linux-musl instead.
-K="--init target/x86_64-unknown-linux-musl/release/kiln-init --allow-custom-init"
 kiln convert alpine:3
-kiln run $K alpine:3 -- sh -c 'echo hello'
-kiln run $K -t -i alpine:3                      # Ctrl-] q stops the guest, Ctrl-] k kills it
+kiln run alpine:3 -- sh -c 'echo hello'
+kiln run -t -i alpine:3                      # Ctrl-] q stops the guest, Ctrl-] k kills it
 ```
 
 ## Concepts

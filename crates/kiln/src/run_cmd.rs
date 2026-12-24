@@ -66,7 +66,7 @@ pub struct RunArgs {
     kernel: Option<PathBuf>,
     #[arg(long)]
     allow_custom_kernel: bool,
-    /// Boot this static kiln-init (needs --allow-custom-init; kiln pins no kiln-init yet).
+    /// Boot this static kiln-init instead of the pinned one (needs --allow-custom-init).
     #[arg(long, value_name = "PATH")]
     init: Option<PathBuf>,
     #[arg(long)]
