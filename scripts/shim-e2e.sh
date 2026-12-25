@@ -7,7 +7,7 @@
 # checks what they print and how they exit. Prints PASS or FAIL per case; exits 1 if any
 # case failed.
 #
-# Needs: containerd 2.2+ and ctr, crictl, script (util-linux), mkfs.erofs (erofs-utils), ip, tc, curl, the CNI
+# Needs: containerd 2.2+ and ctr, crictl, script (util-linux), mkfs.erofs (erofs-utils), ip, tc, curl, jq, the CNI
 # plugins bridge, host-local and loopback, Firecracker or Cloud Hypervisor, and:
 #   KILN_SHIM      the containerd-shim-kiln-v1 binary
 #   KILN_KERNEL    a kiln kernel (vmkit's base profile)
@@ -131,19 +131,20 @@ pod() { # pod <name>: runs a pod sandbox, prints its id
 JSON
   cri runp "$E2E/pods/$1.json"
 }
-container() { # container <pod name> <pod id> <name> <json argv> [<json mounts>]: creates and starts it, prints its id
+container() { # container <pod name> <pod id> <name> <json argv> [<json mounts> [<json linux>]]: creates and starts it, prints its id
   cat > "$E2E/pods/$1-$3.json" <<JSON
 { "metadata": { "name": "$3" }, "image": { "image": "$IMAGE" }, "command": $4,
-  "mounts": ${5:-[]}, "log_path": "$3.log", "linux": {} }
+  "mounts": ${5:-[]}, "log_path": "$3.log", "linux": ${6:-{\}} }
 JSON
   local id
   id=$(cri create "$2" "$E2E/pods/$1-$3.json" "$E2E/pods/$1.json")
   cri start "$id" >/dev/null
   echo "$id"
 }
+state() { cri inspect -o go-template --template '{{.status.state}}' "$1"; }
 exited() { # exited <container id> <seconds>: waits for it to exit, prints its exit code
   for _ in $(seq $(($2 * 5))); do
-    if [ "$(cri inspect -o go-template --template '{{.status.state}}' "$1")" = CONTAINER_EXITED ]; then
+    if [ "$(state "$1")" = CONTAINER_EXITED ]; then
       cri inspect -o go-template --template '{{.status.exitCode}}' "$1"
       return
     fi
@@ -189,24 +190,48 @@ cri stop -t 3 "$C" >/dev/null
 code=$(exited "$C" 30)
 if [ "$code" = 137 ]; then pass stop; else fail stop "exit $code"; fi
 
-# 6. A second container running at the same time in one pod is refused. CRI creates the
-# shim's task when the container starts, so the refusal comes from `crictl start`.
+# 6. A sidecar: it runs all along, and an app beside it reaches it on localhost and through
+# an emptyDir, sees its own files, and ends without it.
+KP5=/var/lib/kubelet/pods/kiln-e2e-p5/volumes
+mkdir -p "$KP5/kubernetes.io~empty-dir/www"
+chmod 0777 "$KP5/kubernetes.io~empty-dir/www"
+WWW="[ { \"container_path\": \"/www\", \"host_path\": \"$KP5/kubernetes.io~empty-dir/www\" } ]"
 P5=$(pod p5)
-container p5 "$P5" first '["sleep", "600"]' >/dev/null
-cat > "$E2E/pods/p5-second.json" <<JSON
-{ "metadata": { "name": "second" }, "image": { "image": "$IMAGE" }, "command": ["true"], "log_path": "second.log", "linux": {} }
-JSON
-C=$(cri create "$P5" "$E2E/pods/p5-second.json" "$E2E/pods/p5.json")
-if err=$(cri start "$C" 2>&1); then
-  fail one-at-a-time "started: $err"
-elif echo "$err" | grep -q "one container per pod at a time"; then pass one-at-a-time; else fail one-at-a-time "$err"; fi
+SIDE=$(container p5 "$P5" sidecar '["sh", "-c", "touch /only-here; exec httpd -f -p 9000 -h /www"]' "$WWW")
+C=$(container p5 "$P5" app '["sh", "-c", "echo from the app > /www/page; for i in $(seq 50); do wget -qO- http://127.0.0.1:9000/page && break; sleep 0.2; done; [ -e /only-here ] && echo shared root; echo host=$(hostname) pid=$$; exit 5"]' "$WWW")
+code=$(exited "$C" 60)
+out=$(cri logs "$C" 2>&1)
+if [ "$code" = 5 ] && echo "$out" | grep -q "from the app" && echo "$out" | grep -q "host=p5 pid=1" \
+  && ! echo "$out" | grep -q "shared root" && [ "$(state "$SIDE")" = CONTAINER_RUNNING ]; then pass sidecar; else
+  fail sidecar "exit $code, sidecar $(state "$SIDE"): $(echo "$out" | tail -5 | tr '\n' ' ')"; fi
 
-# 7. Exec: output and exit code, an ExecSync readiness probe that fails and then passes,
+# 7. One container out of memory is reported as OOMKilled, and the sidecar lives on.
+C=$(container p5 "$P5" hungry '["tail", "/dev/zero"]' '[]' '{ "resources": { "memory_limit_in_bytes": 33554432 } }')
+code=$(exited "$C" 60)
+reason=$(cri inspect -o go-template --template '{{.status.reason}}' "$C")
+if [ "$reason" = OOMKilled ] && [ "$code" = 137 ] && [ "$(state "$SIDE")" = CONTAINER_RUNNING ]; then pass oom-killed; else
+  fail oom-killed "exit $code, reason $reason, sidecar $(state "$SIDE")"; fi
+
+# 8. Stats, and resources changed while the sidecar runs (what an in-place resize calls).
+stats=$(cri stats -o json "$SIDE" 2>&1 || true)
+if echo "$stats" | jq -e '.stats[0] | (.cpu.usageCoreNanoSeconds.value | tonumber) > 0 and (.memory.workingSetBytes.value | tonumber) > 0' >/dev/null 2>&1; then
+  pass stats; else fail stats "$(echo "$stats" | tr -d '\n ' | head -c 600)"; fi
+guest() { cri exec "$SIDE" sh -c 'echo $(nproc) $(sed -n "s/^MemTotal: *\([0-9]*\) kB/\1/p" /proc/meminfo)' 2>&1; }
+before=$(guest)
+err=$(cri update --cpu-period 100000 --cpu-quota 200000 --memory $((768 << 20)) "$SIDE" 2>&1) || true
+after=$(guest)
+if [ "${before% *}" = 1 ] && [ "${after% *}" = 2 ] && [ "${after#* }" -gt 716800 ] && [ "${before#* }" -lt 512000 ]; then
+  pass resize; else fail resize "cpus and KiB before: $before, after: $after; $err"; fi
+cri stopp "$P5" >/dev/null
+cri rmp "$P5" >/dev/null
+rm -rf /var/lib/kubelet/pods/kiln-e2e-p5
+
+# 9. Exec: output and exit code, an ExecSync readiness probe that fails and then passes,
 # and a terminal.
 P6=$(pod p6)
 C=$(container p6 "$P6" execs '["sleep", "600"]')
 for _ in $(seq 100); do
-  [ "$(cri inspect -o go-template --template '{{.status.state}}' "$C")" = CONTAINER_RUNNING ] && break; sleep 0.2
+  [ "$(state "$C")" = CONTAINER_RUNNING ] && break; sleep 0.2
 done
 if cri exec -s --timeout 10 "$C" cat /tmp/ready >/dev/null 2>&1; then probe_before=ready; else probe_before=unready; fi
 # crictl reports a non-zero exit as "command terminated with exit code N".
@@ -218,7 +243,7 @@ tty_out=$(script -qec "crictl --config $E2E/crictl.yaml exec -it $C tty" /dev/nu
 if echo "$tty_out" | grep -q "/dev/pts/"; then pass exec-tty; else fail exec-tty "$(echo "$tty_out" | tr -d '\r' | tail -3)"; fi
 if out=$(cri exec "$C" /no/such/command 2>&1); then fail exec-missing "it ran: $out"; else pass exec-missing; fi
 
-# 8. Volumes, laid out as kubelet lays them out (crictl has no kubelet): a Secret (on a
+# 10. Volumes, laid out as kubelet lays them out (crictl has no kubelet): a Secret (on a
 # tmpfs) and a ConfigMap in the atomic writer's ..data layout, and an emptyDir that an
 # init container writes and the app reads. Then the ConfigMap is updated as kubelet
 # updates it, and the app sees the new value.
@@ -266,5 +291,43 @@ fi
 cri rmp "$P7" >/dev/null
 umount "$KP/kubernetes.io~secret/creds"
 rm -rf /var/lib/kubelet/pods/kiln-e2e-p7
+
+# 11. What a CSI driver mounts, laid out as kubelet lays it out: a bind mount at
+# kubernetes.io~csi/<pv>/mount, used whole, read-only, and through a subPath (a bind mount of
+# the directory in it), and the file for the termination message.
+KD=/var/lib/kubelet/pods/kiln-e2e-p8
+DATA=$E2E/csi-data
+rm -rf "$DATA"
+mkdir -p "$DATA/sub/dir" "$KD/volumes/kubernetes.io~csi/pv1/mount" "$KD/volume-subpaths/pv1/app/1" "$KD/containers/app"
+echo "from the node" > "$DATA/file"
+echo "in the subPath" > "$DATA/sub/dir/file"
+chmod 0777 "$DATA"
+: > "$KD/containers/app/0a1b2c3d"
+chmod 0666 "$KD/containers/app/0a1b2c3d"
+mount --bind "$DATA" "$KD/volumes/kubernetes.io~csi/pv1/mount"
+mount --bind "$DATA/sub/dir" "$KD/volume-subpaths/pv1/app/1"
+MOUNTS="[ { \"container_path\": \"/data\", \"host_path\": \"$KD/volumes/kubernetes.io~csi/pv1/mount\" },
+  { \"container_path\": \"/sub\", \"host_path\": \"$KD/volume-subpaths/pv1/app/1\" },
+  { \"container_path\": \"/ro\", \"host_path\": \"$KD/volumes/kubernetes.io~csi/pv1/mount\", \"readonly\": true },
+  { \"container_path\": \"/dev/termination-log\", \"host_path\": \"$KD/containers/app/0a1b2c3d\" } ]"
+P8=$(pod p8)
+C=$(container p8 "$P8" app '["sh", "-c", "cat /data/file /sub/file; echo from the guest > /data/written; mkdir /data/d && mv /data/written /data/d/; touch /ro/x 2>/dev/null && echo writable; while [ ! -e /data/late ]; do sleep 0.1; done; cat /data/late; dd if=/dev/zero of=/data/big bs=1M count=64 2>/dev/null; echo the last word > /dev/termination-log"]' "$MOUNTS" \
+  '{ "security_context": { "run_as_user": { "value": 1234 }, "run_as_group": { "value": 1234 } } }')
+for _ in $(seq 150); do [ -e "$DATA/d/written" ] && break; sleep 0.2; done
+echo "written later" > "$DATA/late.tmp" && mv "$DATA/late.tmp" "$DATA/late"
+code=$(exited "$C" 60)
+out=$(cri logs "$C" 2>&1)
+if [ "$code" = 0 ] && echo "$out" | grep -q "from the node" && echo "$out" | grep -q "written later" \
+  && ! echo "$out" | grep -q writable && [ "$(cat "$DATA/d/written" 2>&1)" = "from the guest" ] \
+  && [ "$(stat -c '%u:%g' "$DATA/d/written" 2>&1)" = 1234:1234 ] && [ "$(stat -c %s "$DATA/big" 2>&1)" = $((64 << 20)) ]; then
+  pass csi; else fail csi "exit $code: $(echo "$out" | tail -5 | tr '\n' ' ') $(ls -lnR "$DATA" | tr '\n' ' ')"; fi
+if echo "$out" | grep -q "in the subPath"; then pass sub-path; else fail sub-path "$(echo "$out" | tail -5 | tr '\n' ' ')"; fi
+if [ "$(cat "$KD/containers/app/0a1b2c3d")" = "the last word" ]; then pass termination-log; else
+  fail termination-log "$(cat "$KD/containers/app/0a1b2c3d")"; fi
+cri stopp "$P8" >/dev/null
+cri rmp "$P8" >/dev/null
+if umount "$KD/volume-subpaths/pv1/app/1" "$KD/volumes/kubernetes.io~csi/pv1/mount"; then pass unmount; else
+  fail unmount "the pod left its volumes busy"; fi
+mountpoint -q "$KD/volumes/kubernetes.io~csi/pv1/mount" || rm -rf "$KD" "$DATA"
 
 exit $FAILED

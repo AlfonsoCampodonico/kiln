@@ -165,6 +165,89 @@ jobs:
           KILN_TEST_BUILDERS=potter,buildkit,podman,buildah cargo test -p kiln --test build -- --nocapture real_builders
       - name: buildctl
         run: BUILDKIT_HOST=tcp://127.0.0.1:1234 KILN_TEST_BUILDERS=buildkit cargo test -p kiln --test build -- --nocapture real_builders
+  # Pods through a real containerd's CRI (docs/kubernetes.md), on both VMMs, and the root tests
+  # of what serves and runs a pod's containers.
+  shim-x86_64:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CONTAINERD: 2.2.6
+      CRICTL: v1.35.0
+      CNI_PLUGINS: v1.8.0
+      EROFS_UTILS: v1.8.10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: >-
+          sudo apt-get update && sudo apt-get install -y busybox-static flex bison bc libelf-dev libssl-dev jq
+          autoconf automake libtool pkg-config uuid-dev liblz4-dev zlib1g-dev
+      - name: Find the pinned vmkit
+        id: vmkit
+        run: |
+          vmkit=$(cargo metadata --locked --format-version 1 | jq -c '.packages[] | select(.name == "vmkit")')
+          echo "dir=$(dirname "$(jq -r .manifest_path <<<"$vmkit")")" >> "$GITHUB_OUTPUT"
+          echo "rev=$(jq -r .source <<<"$vmkit" | sed 's/.*#//')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: out/vmlinux-*-x86_64
+          key: vmkit-kernel-x86_64-${{ steps.vmkit.outputs.rev }}
+      - name: Build vmkit's kernel (cached per vmkit revision)
+        run: ls out/vmlinux-*-x86_64 2>/dev/null || "${{ steps.vmkit.outputs.dir }}/kernels/build.sh" x86_64 out
+      - name: Root tests of the file server and of kiln-init's pod mode
+        shell: bash
+        run: |
+          for t in "-p kiln-share --tests" "-p kiln-init --tests"; do
+            # shellcheck disable=SC2086
+            cargo test $t --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+          done | while read -r bin; do sudo "$bin" --test-threads=1 </dev/null; done
+      - name: containerd, crictl, the CNI plugins and mkfs.erofs
+        run: |
+          mkdir "$RUNNER_TEMP/dl" && cd "$RUNNER_TEMP/dl"
+          fetch() { curl -sfLO --retry 3 "$1" && curl -sfL --retry 3 "$1$2" | grep -oE '^[0-9a-f]{64}' | sed "s|\$|  $(basename "$1")|" | sha256sum -c -; }
+          gh=https://github.com
+          fetch "$gh/containerd/containerd/releases/download/v$CONTAINERD/containerd-$CONTAINERD-linux-amd64.tar.gz" .sha256sum
+          fetch "$gh/kubernetes-sigs/cri-tools/releases/download/$CRICTL/crictl-$CRICTL-linux-amd64.tar.gz" .sha256
+          fetch "$gh/containernetworking/plugins/releases/download/$CNI_PLUGINS/cni-plugins-linux-amd64-$CNI_PLUGINS.tgz" .sha256
+          sudo mkdir -p /opt/kiln-e2e/cni
+          sudo tar -xzf containerd-*.tar.gz -C /opt/kiln-e2e
+          sudo tar -xzf crictl-*.tar.gz -C /opt/kiln-e2e/bin
+          sudo tar -xzf cni-plugins-*.tgz -C /opt/kiln-e2e/cni
+          # Ubuntu 24.04 has erofs-utils 1.7.
+          git clone -q --depth 1 --branch "$EROFS_UTILS" "$gh/erofs/erofs-utils"
+          (cd erofs-utils && ./autogen.sh && ./configure --disable-fuse && make -j"$(nproc)") >erofs-utils.log 2>&1 || { tail -50 erofs-utils.log; exit 1; }
+          sudo install -m 0755 erofs-utils/mkfs/mkfs.erofs /opt/kiln-e2e/bin/
+      - name: The shim, kiln-init, the VMMs, and the user the VMs run as
+        run: |
+          cargo build -p kiln-shim
+          cargo build --release --target x86_64-unknown-linux-musl -p kiln-init
+          cargo build --locked --manifest-path "${{ steps.vmkit.outputs.dir }}/Cargo.toml" --bin vmkit-sandbox --target-dir target
+          "${{ steps.vmkit.outputs.dir }}/scripts/install-vmms.sh" "$RUNNER_TEMP/vmms"
+          sudo install -m 0755 -t /opt/kiln-e2e/bin "$RUNNER_TEMP"/vmms/* target/debug/{vmkit-sandbox,containerd-shim-kiln-v1} \
+            target/x86_64-unknown-linux-musl/release/kiln-init
+          sudo install -m 0644 out/vmlinux-*-x86_64 /opt/kiln-e2e/vmlinux
+          "${{ steps.vmkit.outputs.dir }}/scripts/install-apparmor.sh" /opt/kiln-e2e/bin/vmkit-sandbox
+          sudo useradd --system --groups kvm kiln
+          # Docker's firewall drops what the pods' bridge forwards.
+          sudo iptables -P FORWARD ACCEPT
+      - name: Pods on Firecracker
+        run: &e2e |
+          b=/opt/kiln-e2e/bin
+          sudo env PATH="$b:$PATH" CNI_BIN=/opt/kiln-e2e/cni IMAGE=public.ecr.aws/docker/library/busybox:1.37 \
+            KILN_SHIM=$b/containerd-shim-kiln-v1 KILN_INIT=$b/kiln-init VMKIT_SANDBOX=$b/vmkit-sandbox \
+            KILN_KERNEL=/opt/kiln-e2e/vmlinux KILN_USER=kiln KILN_VMM="${KILN_VMM:-firecracker}" scripts/shim-e2e.sh
+      - name: Pods on Cloud Hypervisor
+        if: success() || failure()
+        env:
+          KILN_VMM: cloud-hypervisor
+        run: *e2e
+      - name: The logs
+        if: failure() || cancelled()
+        run: |
+          sudo tail -n 150 /var/lib/kiln-shim-e2e/containerd.log || true
+          sudo sh -c 'tail -n 50 /var/lib/kiln-shim-e2e/pods/*-logs/*.log' || true
   registries:
     runs-on: ubuntu-24.04
     permissions:

@@ -859,14 +859,14 @@ fn bad_frames_are_violations() {
     }
     let vm = fake(|sock, killed| {
         let mut c = connect(&sock, port::CONTROL);
-        send(&mut c, GuestMessage::Hello(Hello { protocol: 4 }));
+        send(&mut c, GuestMessage::Hello(Hello { protocol: 5 }));
         wait_killed(&killed);
     });
     let (st, _) = streams(None);
     let o = Session::start(vm, config(), st, opts()).unwrap().finish_within(LIMIT);
     assert_eq!(
         o.violation.as_deref(),
-        Some("unsupported guest protocol 4 (this kiln speaks 1 to 3)")
+        Some("unsupported guest protocol 5 (this kiln speaks 1 to 4)")
     );
 }
 

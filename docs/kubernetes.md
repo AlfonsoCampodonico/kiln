@@ -1,13 +1,16 @@
 # Running pods: the containerd shim
 
-`containerd-shim-kiln-v1` is a containerd shim v2 (runtime type `io.containerd.kiln.v1`). Behind a Kubernetes RuntimeClass `kiln`, it runs a pod's container as a kiln microVM that owns the pod IP. kubelet, the CRI log files, Services, NetworkPolicy and HTTP/TCP probes keep working.
+`containerd-shim-kiln-v1` is a containerd shim v2 (runtime type `io.containerd.kiln.v1`). Behind a Kubernetes RuntimeClass `kiln`, it runs a pod as one kiln microVM that owns the pod IP, with the pod's containers inside it. kubelet, the CRI log files, Services, NetworkPolicy and HTTP/TCP probes keep working.
 
-The design is [specs/2026-10-21-kiln-shim-v1-design.md](superpowers/specs/2026-10-21-kiln-shim-v1-design.md), with exec and volumes in [specs/2026-10-30-kiln-shim-exec-volumes-design.md](superpowers/specs/2026-10-30-kiln-shim-exec-volumes-design.md). This page is how to run it.
+The design is [specs/2026-10-21-kiln-shim-v1-design.md](superpowers/specs/2026-10-21-kiln-shim-v1-design.md), with exec and volumes in [specs/2026-10-30-kiln-shim-exec-volumes-design.md](superpowers/specs/2026-10-30-kiln-shim-exec-volumes-design.md) and pods of several containers, CSI volumes, stats and resize in [specs/2026-12-25-kiln-shim-pods-design.md](superpowers/specs/2026-12-25-kiln-shim-pods-design.md). This page is how to run it.
 
 ## What works, and what does not yet
 
 **Works:**
-- Pods with one workload container at a time: init containers run in sequence, each in its own VM.
+- Pods of any shape: several containers, sidecars (init containers with `restartPolicy: Always`) and init containers. They share the pod's VM, its network, `localhost`, hostname and `/dev/shm`. Each has its own root filesystem, PIDs, mounts, capabilities and limits. The VM starts with the pod's first container and ends with the pod. `shareProcessNamespace` works.
+- CPU and memory limits per container, enforced by cgroups inside the VM. A container that exceeds its memory limit is `OOMKilled`, and the others live on.
+- In-place resize of CPU and memory, with no restart: the VM gains memory and vCPUs up to `max_memory_mib` and `max_cpus`.
+- Stats: `crictl stats`, and `kubectl top` with the kubelet setting under [Pod metrics](#pod-metrics).
 - stdout and stderr (with or without a terminal), reaching the CRI log as with runc.
 - Exit codes.
 - Stop with SIGTERM, then SIGKILL after the grace period.
@@ -17,18 +20,34 @@ The design is [specs/2026-10-21-kiln-shim-v1-design.md](superpowers/specs/2026-1
 - `kubectl exec`, with and without a terminal, and exec probes.
 - Volumes:
   - Secrets, ConfigMaps, projected volumes (the service-account token too) and the downward API, as read-only files in kubelet's `..data` layout. kubelet's updates reach the running guest within seconds.
-  - A `subPath` that names one file of those volumes.
-  - `emptyDir`. On disk, it lives on one disk per pod, so what an init container writes reaches the app. With `medium: Memory` it is a tmpfs in each VM, not shared between the pod's containers.
+  - CSI volumes, NFS and the other volume types kubelet mounts on the node, read-write or read-only, and shared with the node and other pods while the pod runs.
+  - `subPath`, a file or a directory, of all of these and of an `emptyDir` on disk.
+  - `emptyDir`. On disk, it lives on one disk per pod, so what an init container writes reaches the app. With `medium: Memory` it is a tmpfs in the VM. The pod's containers share both kinds.
+- The termination message, and `hostAliases`.
 
 **Not yet:**
-- hostPath, CSI and NFS volumes, and `subPath` directories (refused).
+- hostPath volumes, raw block volumes (`volumeDevices`) and a `subPath` of an `emptyDir` with `medium: Memory` (refused).
 - `emptyDir` `sizeLimit` (not enforced inside the VM).
-- The termination message (`/dev/termination-log` is not copied back).
-- `Stats` and `OOMKilled`.
-- In-place resize.
-- Sidecars and multi-container pods: a second container fails to start while another runs.
 - `hostNetwork` pods (refused).
 - IPv6 inside the guest.
+- Device plugins, GPUs among them (refused, unless the container is privileged: then the guest's own devices are what it sees).
+
+**Differences from runc on volumes that the node serves (CSI, NFS and the like):**
+- A file lock holds inside the pod, not against other pods or the node. Don't put a database that several pods open on one.
+- Access is checked as the process's user and group. NFS doesn't see its supplementary groups. POSIX ACLs are not visible.
+- A mount made below the volume on the node after the pod started doesn't show up.
+- Every file operation crosses the VM's boundary, so many small files are slower than on `emptyDir`.
+
+## Resources
+
+A VM boots with the memory its first containers need, and grows when another container starts or a resize asks for more. It gives memory back when a resize lowers the need and the guest can free it.
+- With memory limits, the VM has their sum. The containers without a limit have `default_memory_mib` together. 64 MiB for the guest's kernel come on top.
+- `max_memory_mib` caps it, and what goes beyond it is refused. Its default is 4 times the memory at boot, at least 4 GiB, and at most the node's memory.
+- vCPUs follow the CPU limits, rounded up, from `default_cpus` to `max_cpus`.
+
+### Pod metrics
+
+containerd gets each container's CPU, memory and PIDs from inside the guest. kubelet reads them from containerd only with the `PodAndContainerStatsFromCRI` feature gate. Without it, kubelet reads the node's cgroups, where the pod's VM shows up as the pod's own usage but not per container.
 
 ## Node requirements
 
@@ -49,9 +68,11 @@ The design is [specs/2026-10-21-kiln-shim-v1-design.md](superpowers/specs/2026-1
    kernel = "/var/lib/kiln/boot/vmlinux"
    init = "/usr/local/lib/kiln/kiln-init"
    vmm = "firecracker"                          # or "cloud-hypervisor"
-   default_memory_mib = 1024                    # guest memory without a memory limit
-   scratch_disk = "4G"                          # each VM's writable layer
-   pod_disk = "1G"                              # each pod's disk for its emptyDir volumes
+   default_memory_mib = 1024                    # guest memory for the containers without a memory limit
+   max_memory_mib = 8192                        # the most a pod's VM grows to (default: see Resources)
+   max_cpus = 8                                 # the most vCPUs of a pod's VM
+   scratch_disk = "4G"                          # a pod's room for its containers' writable layers
+   pod_disk = "1G"                              # and, on the same disk, for its emptyDir volumes
    egress_allow = ["169.254.20.10/32"]          # e.g. NodeLocal DNSCache, despite the link-local deny
    ```
 
@@ -88,7 +109,7 @@ The design is [specs/2026-10-21-kiln-shim-v1-design.md](superpowers/specs/2026-1
    handler: kiln
    overhead:
      podFixed:
-       memory: 40Mi
+       memory: 130Mi                            # guest kernel, VMM, and the shim's processes
        cpu: 50m
    ```
 
@@ -121,9 +142,14 @@ crictl rm "$CTR"; crictl stopp "$POD"; crictl rmp "$POD"
 - HTTP to the pod IP from the node;
 - the metadata and node deny list, with another pod reachable;
 - stop with an ignored SIGTERM;
-- a concurrent second container refused;
+- a sidecar that an app reaches on `localhost` and through an `emptyDir`;
+- a container killed for its memory while the sidecar lives on, reported as `OOMKilled`;
+- stats, and more CPU and memory for a running container;
 - exec, an exec readiness probe, a tty exec and a missing command;
-- a Secret, a ConfigMap and an `emptyDir` handed from an init container to the app, then a ConfigMap update seen live, and the pod disk removed with the pod.
+- a Secret, a ConfigMap and an `emptyDir` handed from an init container to the app, then a ConfigMap update seen live, and the pod disk removed with the pod;
+- a CSI-like volume read and written by another user, read-only, and through a `subPath`; the termination message; and the volumes free to unmount after the pod.
+
+CI runs it on both VMMs (the `shim-x86_64` job).
 
 On this repository's Lima VM:
 
@@ -138,6 +164,6 @@ sudo env KILN_SHIM=$T/debug/containerd-shim-kiln-v1 KILN_KERNEL=... KILN_INIT=..
 - **containerd's log.** It holds the shim's own errors:
   - a rootfs from another snapshotter (`kiln needs containerd's erofs snapshotter`);
   - a refused mount;
-  - a second container;
+  - a container that needs more than `max_memory_mib`;
   - the VM worker's failures, such as the VMM not found, the device budget, or the kiln user's permissions.
-- **Leftovers.** A worker's directory is `/run/kiln-shim/vm/<namespace>-<id>`, and its scratch disk is under `<store>/shim-scratch`. Both are removed when the worker ends.
+- **Leftovers.** A pod's VM has its directory under `/run/kiln-shim/vm`, removed when the VM ends, and its disk under `<store>/shim-scratch`, removed when the pod ends.
