@@ -48,7 +48,8 @@ impl TransferReport {
 pub enum Fetch {
     /// Every chunk, before the snapshot is tagged.
     Eager,
-    /// The manifest and config only (for `write_lazy` and lazy restore).
+    /// The manifest, the config and [`crate::KILN_JSON`] only (for `write_lazy` and lazy
+    /// restore).
     Lazy,
 }
 
@@ -135,12 +136,13 @@ pub fn pull(store: &Store, client: &Client, reference: &Reference, tag: &str, fe
         manifest,
         config,
     };
-    if fetch == Fetch::Eager {
-        let chunks = fetch_layers(store, client, repo, &loaded)?;
-        report.blobs += chunks.blobs;
-        report.bytes += chunks.bytes;
-        report.skipped += chunks.skipped;
-    }
+    let chunks = match fetch {
+        Fetch::Eager => fetch_layers(store, client, repo, &loaded)?,
+        Fetch::Lazy => fetch_record(store, client, repo, &loaded)?,
+    };
+    report.blobs += chunks.blobs;
+    report.bytes += chunks.bytes;
+    report.skipped += chunks.skipped;
     store.set_ref(tag, &top.digest)?;
     Ok(Pulled { loaded, report })
 }
@@ -150,6 +152,20 @@ pub fn pull(store: &Store, client: &Client, reference: &Reference, tag: &str, fe
 pub fn fetch_chunks(store: &Store, client: &Client, repo: &str, loaded: &Loaded) -> Result<TransferReport> {
     let _lock = store.lock_shared()?;
     fetch_layers(store, client, repo, loaded)
+}
+
+/// Fetches the chunks of [`crate::KILN_JSON`], which `write_lazy` needs in the store.
+fn fetch_record(store: &Store, client: &Client, repo: &str, loaded: &Loaded) -> Result<TransferReport> {
+    let mut report = TransferReport::new(&loaded.digest);
+    let chunks: Vec<_> = loaded
+        .kiln_json()?
+        .into_iter()
+        .flat_map(|f| f.chunks.iter().flatten())
+        .collect();
+    for d in loaded.manifest.layers.iter().filter(|l| chunks.contains(&&l.digest)) {
+        report.count(client.fetch_blob(repo, &d.digest, d.size, store)?, d);
+    }
+    Ok(report)
 }
 
 fn fetch_layers(store: &Store, client: &Client, repo: &str, loaded: &Loaded) -> Result<TransferReport> {

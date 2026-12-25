@@ -8,6 +8,9 @@ use anyhow::Result;
 use kiln_run::options::{DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_STOP_TIMEOUT, NetOptions, PortSpec, parse_size};
 use kiln_run::{RunOptions, VmmKind};
 
+#[cfg(target_os = "linux")]
+use crate::detach;
+
 /// The exit code for errors before the guest runs, as `docker run` uses it.
 pub const EXIT_ERROR: u8 = 125;
 
@@ -16,6 +19,13 @@ pub struct RunArgs {
     /// The VMM: firecracker (the default) or cloud-hypervisor.
     #[arg(long, default_value = "firecracker", value_parser = |s: &str| s.parse::<VmmKind>())]
     vmm: VmmKind,
+    /// Run in the background: print the run's name once its command runs. kiln ps, logs,
+    /// exec and stop take that name.
+    #[arg(short, long, conflicts_with_all = ["interactive", "tty"])]
+    detach: bool,
+    /// What other kiln commands call the run, instead of its id.
+    #[arg(long)]
+    name: Option<String>,
     #[arg(long, default_value_t = DEFAULT_CPUS)]
     cpus: u8,
     /// Guest memory in MiB.
@@ -81,15 +91,7 @@ pub struct RunArgs {
 impl RunArgs {
     pub fn options(&self) -> Result<RunOptions> {
         let net = if self.net {
-            let mut n = NetOptions {
-                publish: self.publish.clone(),
-                ..NetOptions::default()
-            };
-            let mut policy_set = false;
-            for e in &self.egress {
-                n.add_egress(e, &mut policy_set).map_err(anyhow::Error::msg)?;
-            }
-            Some(n)
+            Some(net_options(&self.egress, &self.publish)?)
         } else {
             if !self.egress.is_empty() || !self.publish.is_empty() {
                 anyhow::bail!("--egress and -p need --net");
@@ -98,6 +100,7 @@ impl RunArgs {
         };
         let o = RunOptions {
             image: self.image.clone(),
+            name: self.name.clone(),
             vmm: self.vmm,
             cpus: self.cpus,
             memory_mib: self.memory,
@@ -122,38 +125,88 @@ impl RunArgs {
     }
 }
 
+/// `--egress` and `-p` as options.
+pub fn net_options(egress: &[String], publish: &[PortSpec]) -> Result<NetOptions> {
+    let mut n = NetOptions {
+        publish: publish.to_vec(),
+        ..NetOptions::default()
+    };
+    let mut policy_set = false;
+    for e in egress {
+        n.add_egress(e, &mut policy_set).map_err(anyhow::Error::msg)?;
+    }
+    Ok(n)
+}
+
 /// Runs the image; returns the exit code.
 #[cfg(target_os = "linux")]
 pub fn run(open_store: impl FnOnce() -> Result<kiln_store::Store>, args: &RunArgs) -> Result<u8> {
-    use kiln_proto::sanitize::clean_line;
-    use kiln_run::{EXIT_KILLED, Run, Streams, install_signals, tty};
+    use kiln_run::{Run, Streams, install_signals, tty};
 
     let t0 = std::time::Instant::now();
     let opts = args.options()?;
+    if args.detach && !detach::is_child() {
+        return detach::again();
+    }
     // Before anything slow: an interrupt during setup aborts it cleanly (137).
     let signals = install_signals(opts.tty)?;
     let store = open_store()?;
     let store = &store;
-    crate::refuse_snapshot(store, &opts.image, "kiln cannot run snapshots yet")?;
+    crate::refuse_snapshot(store, &opts.image, "kiln restore starts it")?;
     let raw_tty = opts.tty && opts.interactive;
     if raw_tty && !tty::stdin_is_terminal() {
         anyhow::bail!("the input device is not a TTY (-t with -i needs a terminal on stdin)");
     }
-    let streams = Streams {
-        stdin: opts
-            .interactive
-            .then(|| Box::new(std::io::stdin()) as Box<dyn std::io::Read + Send>),
+    let detached = args.detach.then(detach::Child::new);
+    let streams = match &detached {
+        Some(d) => d.streams(),
+        None => Streams {
+            stdin: opts
+                .interactive
+                .then(|| Box::new(std::io::stdin()) as Box<dyn std::io::Read + Send>),
+            ..own_streams()
+        },
+    };
+    let started = Run::start(store, &opts, streams, &mut notice, &|| signals.interrupted());
+    let raw = || {
+        if raw_tty {
+            tty::RawMode::enter().map(Some)
+        } else {
+            Ok(None)
+        }
+    };
+    drive(started, signals, detached, raw, t0)
+}
+
+/// kiln's own stdout and stderr, and no stdin.
+#[cfg(target_os = "linux")]
+pub fn own_streams() -> kiln_run::Streams {
+    kiln_run::Streams {
+        stdin: None,
         stdout: Box::new(std::io::stdout()),
         stderr: Box::new(std::io::stderr()),
-    };
-    let started = Run::start(
-        store,
-        &opts,
-        streams,
-        &mut |line| eprintln!("kiln: {}", clean_line(line)),
-        &|| signals.interrupted(),
-    );
-    let run = match started {
+    }
+}
+
+/// Prints a run's one-line notice.
+#[cfg(target_os = "linux")]
+pub fn notice(line: &str) {
+    eprintln!("kiln: {}", kiln_proto::sanitize::clean_line(line));
+}
+
+/// Takes a run that has started (or failed to) to its end, and reports it; the exit code.
+#[cfg(target_os = "linux")]
+pub fn drive(
+    started: kiln_run::Result<kiln_run::Run>,
+    signals: kiln_run::Forwarder,
+    detached: Option<detach::Child>,
+    raw: impl FnOnce() -> std::io::Result<Option<kiln_run::tty::RawMode>>,
+    t0: std::time::Instant,
+) -> Result<u8> {
+    use kiln_proto::sanitize::clean_line;
+    use kiln_run::EXIT_KILLED;
+
+    let mut run = match started {
         Ok(run) => run,
         // A user's kill before the guest ran, as an interrupt before Hello is.
         Err(kiln_run::Error::Interrupted) => {
@@ -168,7 +221,10 @@ pub fn run(open_store: impl FnOnce() -> Result<kiln_store::Store>, args: &RunArg
         eprintln!("kiln: note: {name} arrived before the guest started and was not forwarded to it");
     }
     // A failure from here drops the run, and the session kills its VM.
-    let raw = if raw_tty { Some(tty::RawMode::enter()?) } else { None };
+    let raw = raw()?;
+    if let Some(d) = detached {
+        d.follow(&mut run)?;
+    }
     let report = run.wait();
     drop(raw);
     drop(signals);
@@ -209,9 +265,7 @@ pub fn run(open_store: impl FnOnce() -> Result<kiln_store::Store>, args: &RunArg
     }
     if let Some((dir, scratch)) = &report.kept {
         eprintln!("kiln: run directory kept: {}", dir.display());
-        if let Some(scratch) = scratch {
-            eprintln!("kiln: scratch directory kept: {}", scratch.display());
-        }
+        eprintln!("kiln: scratch directory kept: {}", scratch.display());
     }
     Ok(u8::try_from(o.exit_code).unwrap_or(EXIT_ERROR))
 }

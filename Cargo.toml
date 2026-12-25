@@ -8,7 +8,7 @@ members = ["crates/*"]
 # snapshot, restore and lazy restore (vmkit PR #11), and dropping invalid packets from pasta,
 # which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18).
 [workspace.dependencies]
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "60d1e5e8f4261d7b1420287da39da5e027b9f905" }
 
 [workspace.package]
 edition = "2024"

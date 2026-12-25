@@ -199,6 +199,7 @@ pub struct Handle {
     out: SyncSender<Out>,
     /// A full queue was reported: one violation, however many sends find it full.
     full: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
     execs: Arc<Execs>,
     files: Arc<FileBudget>,
 }
@@ -244,6 +245,11 @@ impl FileBudget {
 }
 
 impl Handle {
+    /// The guest's main process has started (it may have ended since).
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
     /// SIGINT: the first asks the guest to stop, the second kills the VM.
     pub fn interrupt(&self) {
         let _ = self.events.send(Event::Interrupt);
@@ -634,6 +640,7 @@ impl Session {
             events: tx,
             out: out_tx,
             full: Arc::new(AtomicBool::new(false)),
+            started: Arc::new(AtomicBool::new(false)),
             execs,
             files,
         };
@@ -1026,6 +1033,7 @@ impl Session {
                     GuestMessage::Stage(s) => self.stages.push(s.n),
                     GuestMessage::Running => {
                         self.running_at.get_or_insert(now);
+                        self.handle.started.store(true, Ordering::SeqCst);
                         self.boot_deadline = None;
                         self.handle.execs.thaw();
                     }

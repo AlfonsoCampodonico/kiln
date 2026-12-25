@@ -149,6 +149,8 @@ impl BuildVm {
         let mut info = RunInfo {
             version: RUN_INFO_VERSION,
             id: run_dir.id.clone(),
+            name: None,
+            started: rundir::unix_now(),
             boot_id: rundir::boot_id(),
             hostname: rundir::hostname(),
             kiln: rundir::identity(std::process::id()).ok_or_else(|| Error::refused("cannot read /proc/self/stat"))?,
@@ -209,6 +211,7 @@ impl BuildVm {
             tap: None,
             console_log: console.fifo.clone(),
             run_dir: run_dir.path.clone(),
+            scratch_dir: Some(scratch_dir.path.clone()),
         };
         let config = spec.config(exit_method(vmm.as_ref()));
         config.validate()?;

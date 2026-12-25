@@ -4,6 +4,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::{Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +13,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiln_proto::{
-    Config, EXIT_INFRA, ExitMethod, Exited, GuestMessage, Hello, HostMessage, InitFailed, Process, Ready, Reconnect,
-    Resume, Scratch, Service, Shutdown, Stage, WindowSize, port, read_message, write_message,
+    Config, EXIT_INFRA, ExecExited, ExecStarted, ExecStream, ExitMethod, Exited, GuestMessage, Hello, HostMessage,
+    InitFailed, Process, Ready, Reconnect, Resume, Scratch, Service, Shutdown, Stage, WindowSize, port, read_message,
+    write_message,
 };
-use kiln_run::{EXIT_KILLED, Session, SessionOptions, Streams};
+use kiln_run::control::{Client, ExecRequest, Server};
+use kiln_run::record::{self, Record};
+use kiln_run::{EXIT_KILLED, RunHandle, Session, SessionOptions, SignalTarget, Streams};
+use kiln_store::{Digest, Store};
 use vmkit::{Capabilities, EndReason, SnapshotBundle, Vm, VmEnd};
 
 fn config() -> Config {
@@ -1704,4 +1709,229 @@ fn a_guest_that_parks_too_late_comes_back_all_the_same() {
     });
     assert!(why.contains("did not close its connections within 10s"), "{why}");
     assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
+}
+
+/// A run's control socket in a directory of its own, for `s`.
+struct Controlled {
+    dir: tempfile::TempDir,
+    store: Store,
+    server: Option<Server>,
+}
+
+impl Controlled {
+    fn new(s: &Session, built_init: Option<&[u8]>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store")).unwrap();
+        let init = built_init.map(|b| {
+            let path = dir.path().join("init.erofs");
+            std::fs::write(&path, b).unwrap();
+            path
+        });
+        let digest = Digest::of(built_init.unwrap_or_default()).to_string();
+        let mut config = config();
+        config.process.env = vec!["A=1".into()];
+        config.process.working_dir = Some("/w".into());
+        let record = Record {
+            version: record::VERSION,
+            protocol: 0,
+            image: "img".into(),
+            manifest: digest.clone(),
+            arch: "amd64".into(),
+            init: digest,
+            layers: vec![Digest::of(b"layer").to_string(); config.layers as usize],
+            config,
+            net: None,
+        };
+        let run = RunHandle::new(s.handle(), store.clone(), record, init);
+        Self {
+            server: Some(Server::start(dir.path(), run).unwrap()),
+            dir,
+            store,
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect(self.dir.path()).unwrap()
+    }
+}
+
+/// A connected exec stream.
+fn exec_stream(sock: &Path, id: u32, stream: ExecStream) -> UnixStream {
+    let mut s = connect(sock, port::EXEC);
+    s.write_all(&stream.header(id)).unwrap();
+    s
+}
+
+fn next_host(c: &mut UnixStream) -> HostMessage {
+    read_message::<_, HostMessage>(c).unwrap().expect("a message")
+}
+
+/// Agent sandbox design §6.2: an exec's descriptors cross the control socket, its signals
+/// follow, and it takes the main process's environment and directory.
+#[test]
+fn execs_run_through_the_control_socket() {
+    let vm = fake(|sock, _| {
+        let (mut c, out, err) = boot4(&sock);
+        let HostMessage::ExecStart(e) = next_host(&mut c) else {
+            panic!()
+        };
+        assert_eq!(e.process.cmd, ["cat", "-"]);
+        assert_eq!(e.process.env, ["A=1", "B=2"]);
+        assert_eq!(e.process.working_dir.as_deref(), Some("/w"));
+        assert!(e.stdin && e.tty.is_none());
+        send(&mut c, GuestMessage::ExecStarted(ExecStarted { id: e.id }));
+        let mut stdin = exec_stream(&sock, e.id, ExecStream::Stdin);
+        let mut stdout = exec_stream(&sock, e.id, ExecStream::Stdout);
+        let mut stderr = exec_stream(&sock, e.id, ExecStream::Stderr);
+        let mut typed = Vec::new();
+        stdin.read_to_end(&mut typed).unwrap();
+        stdout.write_all(&typed).unwrap();
+        stderr.write_all(b"oops").unwrap();
+        let HostMessage::ExecSignal(s) = next_host(&mut c) else {
+            panic!()
+        };
+        assert_eq!((s.id, s.sig), (e.id, 15));
+        drop((stdout, stderr));
+        send(
+            &mut c,
+            GuestMessage::ExecExited(ExecExited {
+                id: e.id,
+                signaled: true,
+                code: 15,
+            }),
+        );
+        // The second one's client goes away: SIGHUP.
+        let HostMessage::ExecStart(e) = next_host(&mut c) else {
+            panic!()
+        };
+        assert!(!e.stdin);
+        send(&mut c, GuestMessage::ExecStarted(ExecStarted { id: e.id }));
+        let streams = [ExecStream::Stdout, ExecStream::Stderr].map(|s| exec_stream(&sock, e.id, s));
+        let HostMessage::ExecSignal(s) = next_host(&mut c) else {
+            panic!()
+        };
+        assert_eq!((s.id, s.sig), (e.id, 1));
+        drop((streams, out, err));
+        exited(&mut c, 0);
+    });
+    let (st, _) = streams(None);
+    let mut s = Session::start(vm, config(), st, opts_exec()).unwrap();
+    assert!(s.wait_running());
+    let run = Controlled::new(&s, None);
+    let (o, ()) = drive(s, |_| {
+        let request = |cmd: &[&str], stdin| ExecRequest {
+            cmd: cmd.iter().map(ToString::to_string).collect(),
+            env: vec!["B=2".into()],
+            stdin,
+            ..ExecRequest::default()
+        };
+        let pipe = || std::io::pipe().unwrap();
+        let ((in_r, mut in_w), (mut out_r, out_w), (mut err_r, err_w)) = (pipe(), pipe(), pipe());
+        let exec = run
+            .client()
+            .exec(
+                request(&["cat", "-"], true),
+                Some(in_r.as_fd()),
+                out_w.as_fd(),
+                err_w.as_fd(),
+            )
+            .unwrap();
+        drop((in_r, out_w, err_w));
+        in_w.write_all(b"typed").unwrap();
+        drop(in_w);
+        let mut out = [0u8; 5];
+        out_r.read_exact(&mut out).unwrap();
+        assert_eq!(&out, b"typed");
+        SignalTarget::terminate(&exec.target().unwrap());
+        assert_eq!(exec.wait(), Ok(128 + 15));
+        let mut err = String::new();
+        err_r.read_to_string(&mut err).unwrap();
+        assert_eq!(err, "oops", "the run closed its copies too");
+
+        // Too big for a frame: refused here, and the run goes on.
+        let big = "x".repeat(100 << 10);
+        let null = std::fs::File::options().write(true).open("/dev/null").unwrap();
+        let start = |r| run.client().exec(r, None, null.as_fd(), null.as_fd()).unwrap();
+        let e = start(request(&[&big], false)).wait().unwrap_err();
+        assert!(e.contains("bytes"), "{e}");
+        drop(start(request(&["sleep"], false)));
+    });
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
+}
+
+fn opts_exec() -> SessionOptions {
+    SessionOptions { exec: true, ..opts() }
+}
+
+/// A snapshot asked for on the control socket holds `kiln.json`, private to this user, and
+/// puts an init layer built for the run in the store; one that fails leaves no directory; a
+/// stop is passed on, and the socket goes with the run.
+#[test]
+fn snapshots_and_stops_through_the_control_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    let vm = fake(|sock, _| {
+        let (mut c, mut out, mut err) = boot4(&sock);
+        for _ in 0..2 {
+            await_suspend(&mut c);
+            drop((out, err));
+            send(&mut c, GuestMessage::Suspended);
+            drop(c);
+            c = come_back(&sock).0;
+            send(&mut c, GuestMessage::Running);
+            (out, err) = (connect(&sock, port::STDOUT), connect(&sock, port::STDERR));
+        }
+        assert!(matches!(next_host(&mut c), HostMessage::Shutdown(_)));
+        drop((out, err));
+        exited(&mut c, 143);
+    });
+    let (st, _) = streams(None);
+    let mut s = Session::start(vm, config(), st, opts_exec()).unwrap();
+    let mut run = Controlled::new(&s, Some(b"init"));
+    let dest = run.dir.path().join("snap");
+    let e = run.client().snapshot(&dest, false).unwrap_err();
+    assert!(e.contains("still starting"), "{e}");
+    assert!(!dest.exists());
+    assert!(s.wait_running());
+    let (o, ()) = drive(s, |_| {
+        run.client().snapshot(&dest, false).unwrap();
+        assert_eq!(dest.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let record = Record::read(&dest).unwrap();
+        assert_eq!((record.protocol, record.image.as_str()), (4, "img"));
+        assert!(run.store.has_blob(&Digest::of(b"init")));
+        let e = run.client().snapshot(&dest, false).unwrap_err();
+        assert!(e.contains("not empty"), "{e}");
+        let broken = run.dir.path().join("broken");
+        let e = run.client().snapshot(&broken, false).unwrap_err();
+        assert!(e.contains("broken"), "{e}");
+        assert!(!broken.exists());
+        run.client().stop().unwrap();
+    });
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 143), "{o:?}");
+    // After the run's end: one that waits for nothing is answered, and nobody can come.
+    let late = run.client();
+    run.server.take();
+    assert!(late.snapshot(&run.dir.path().join("late"), false).is_err());
+    assert!(Client::connect(run.dir.path()).is_err());
+}
+
+#[test]
+fn another_kilns_client_is_refused() {
+    let vm = fake(|_, killed| wait_killed(&killed));
+    let (st, _) = streams(None);
+    let s = Session::start(vm, config(), st, opts_exec()).unwrap();
+    let run = Controlled::new(&s, None);
+    let ask = |line: &str| {
+        let mut c = UnixStream::connect(run.dir.path().join("kiln.sock")).unwrap();
+        c.write_all(line.as_bytes()).unwrap();
+        let mut reply = String::new();
+        c.read_to_string(&mut reply).unwrap();
+        reply
+    };
+    let reply = ask("{\"kiln\": \"9.9.9\", \"op\": {\"unknown\": 1}}\n");
+    assert!(reply.contains("the command is kiln 9.9.9"), "{reply}");
+    for junk in ["\n", "{}\n", "[1]\n"] {
+        assert!(ask(junk).contains("failed"), "{junk:?}");
+    }
+    run.client().kill().unwrap();
+    assert!(s.finish_within(LIMIT).killed);
 }

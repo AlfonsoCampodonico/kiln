@@ -11,7 +11,7 @@ use kiln_store::{Digest, Store, StoreError};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Result, SnapshotError};
-use crate::format::{BUNDLE_JSON, LAZY_JSON, check_name};
+use crate::format::{BUNDLE_JSON, ChunkedFile, KILN_JSON, LAZY_JSON, check_name};
 use crate::load::Loaded;
 
 /// The vmkit lazy index format `lazy.json` carries.
@@ -36,7 +36,8 @@ pub struct LazyFile {
 }
 
 impl LazyIndex {
-    /// The index of every file of `loaded`.
+    /// The index of every file of `loaded` that a lazy bundle does not hold: all but
+    /// [`KILN_JSON`].
     pub fn of(loaded: &Loaded) -> Self {
         Self {
             chunk_size: loaded.config.chunk_size,
@@ -44,6 +45,7 @@ impl LazyIndex {
                 .config
                 .files
                 .iter()
+                .filter(|f| f.name != KILN_JSON)
                 .map(|f| {
                     let file = LazyFile {
                         chunks: f.chunks.clone(),
@@ -96,35 +98,45 @@ fn write_bundle_json(loaded: &Loaded, dest: &Path) -> Result<()> {
 /// written last, so a bundle left by a failure is never taken for a whole one.
 pub fn assemble(store: &Store, loaded: &Loaded, dest: &Path) -> Result<()> {
     empty_dest(dest)?;
-    let chunk_size = loaded.config.chunk_size;
     for f in &loaded.config.files {
-        let mut out = create(dest, &f.name)?;
-        out.set_len(f.size)?;
-        for (i, c) in f.chunks.iter().enumerate() {
-            let Some(d) = c else { continue };
-            let len = f.chunk_len(i, chunk_size);
-            let blob = store.open_blob(d)?;
-            let actual = blob.metadata()?.len();
-            if actual != len {
-                return Err(StoreError::SizeMismatch {
-                    digest: d.clone(),
-                    expected: len,
-                    actual,
-                }
-                .into());
-            }
-            out.seek(SeekFrom::Start(i as u64 * chunk_size))?;
-            io::copy(&mut blob.take(len), &mut out)?;
-        }
-        out.sync_all()?;
+        write_file(store, loaded, f, dest)?;
     }
     write_bundle_json(loaded, dest)
 }
 
+fn write_file(store: &Store, loaded: &Loaded, f: &ChunkedFile, dest: &Path) -> Result<()> {
+    let chunk_size = loaded.config.chunk_size;
+    let mut out = create(dest, &f.name)?;
+    out.set_len(f.size)?;
+    for (i, c) in f.chunks.iter().enumerate() {
+        let Some(d) = c else { continue };
+        let len = f.chunk_len(i, chunk_size);
+        let blob = store.open_blob(d)?;
+        let actual = blob.metadata()?.len();
+        if actual != len {
+            return Err(StoreError::SizeMismatch {
+                digest: d.clone(),
+                expected: len,
+                actual,
+            }
+            .into());
+        }
+        out.seek(SeekFrom::Start(i as u64 * chunk_size))?;
+        io::copy(&mut blob.take(len), &mut out)?;
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
 /// Writes `bundle.json` and `lazy.json` into `dest` (created if missing, else it
-/// must be empty): a bundle whose files are all served on demand (design §6.2).
-pub fn write_lazy(loaded: &Loaded, dest: &Path) -> Result<()> {
+/// must be empty): a bundle whose files are served on demand (design §6.2), but for
+/// [`KILN_JSON`], which is written out when the snapshot has one. Its chunks must be in the
+/// store, where a lazy pull puts them.
+pub fn write_lazy(store: &Store, loaded: &Loaded, dest: &Path) -> Result<()> {
     empty_dest(dest)?;
+    if let Some(f) = loaded.kiln_json()? {
+        write_file(store, loaded, f, dest)?;
+    }
     write_new(dest, LAZY_JSON, &canonical_json(&LazyIndex::of(loaded)))?;
     write_bundle_json(loaded, dest)
 }

@@ -7,7 +7,9 @@ use kiln_registry::Reference;
 use kiln_store::{Digest, Store};
 
 use crate::error::{Result, SnapshotError, json};
-use crate::format::{Limits, SNAPSHOT_ARTIFACT, SNAPSHOT_CONFIG, SnapshotConfig};
+use crate::format::{
+    ChunkedFile, KILN_JSON, Limits, MAX_KILN_JSON, SNAPSHOT_ARTIFACT, SNAPSHOT_CONFIG, SnapshotConfig,
+};
 
 /// A stored snapshot whose manifest and config passed every check.
 #[derive(Debug, Clone)]
@@ -18,6 +20,18 @@ pub struct Loaded {
 }
 
 impl Loaded {
+    /// The entry of [`KILN_JSON`], when the snapshot has one.
+    pub(crate) fn kiln_json(&self) -> Result<Option<&ChunkedFile>> {
+        let f = self.config.files.iter().find(|f| f.name == KILN_JSON);
+        if f.is_some_and(|f| f.size > MAX_KILN_JSON) {
+            return Err(SnapshotError::LimitExceeded {
+                what: "kiln.json size",
+                max: MAX_KILN_JSON,
+            });
+        }
+        Ok(f)
+    }
+
     /// The bundle's size: every file in full, zero chunks included.
     pub fn logical_size(&self) -> u64 {
         self.config.files.iter().map(|f| f.size).sum()

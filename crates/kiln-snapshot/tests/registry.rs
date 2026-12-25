@@ -9,8 +9,8 @@ use kiln_oci::{Descriptor, ImageManifest, canonical_json};
 use kiln_registry::testregistry::{Config, TestRegistry};
 use kiln_registry::{Client, DockerConfig, Reference};
 use kiln_snapshot::{
-    ChunkedFile, Fetch, SNAPSHOT_ARTIFACT, SNAPSHOT_CHUNK, SNAPSHOT_CONFIG, SnapshotConfig, SnapshotError, assemble,
-    chunk_bundle, fetch_chunks, load, pull, push, tag, write_lazy,
+    ChunkedFile, Fetch, LazyIndex, SNAPSHOT_ARTIFACT, SNAPSHOT_CHUNK, SNAPSHOT_CONFIG, SnapshotConfig, SnapshotError,
+    assemble, chunk_bundle, fetch_chunks, load, pull, push, tag, write_lazy,
 };
 use kiln_store::{Digest, Store, StoreError};
 
@@ -83,7 +83,7 @@ fn push_then_pull_round_trips() {
     assert_eq!(lazy.list_blobs().unwrap().len(), 2);
     assert_eq!(lazy.get_ref("vm").unwrap(), Some(d.clone()));
     let out = tempfile::tempdir().unwrap();
-    write_lazy(&pulled.loaded, out.path()).unwrap();
+    write_lazy(&lazy, &pulled.loaded, out.path()).unwrap();
     assert!(out.path().join("lazy.json").is_file());
     // The chunks can follow later, verified.
     let report = fetch_chunks(&lazy, &c, r.repository(), &pulled.loaded).unwrap();
@@ -268,4 +268,36 @@ fn pull_refuses_what_is_not_a_snapshot() {
         Fetch::Lazy,
     );
     assert!(matches!(e, Err(SnapshotError::BadOption(_))));
+}
+
+/// A lazy pull brings kiln's own record along, which a restore reads before the VM exists,
+/// and leaves everything else to be fetched on demand.
+#[test]
+fn a_lazy_pull_brings_kiln_json() {
+    let reg = TestRegistry::start(Config::default());
+    let c = Client::new(&reg.host(), DockerConfig::anonymous()).unwrap();
+    let r = Reference::parse(&format!("{}/team/vm:1", reg.host())).unwrap();
+    let bundle = tempfile::tempdir().unwrap();
+    fs::write(bundle.path().join("bundle.json"), br#"{"version": 1}"#).unwrap();
+    fs::write(bundle.path().join("memory"), vec![7u8; 200 << 10]).unwrap();
+    let record: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    fs::write(bundle.path().join("kiln.json"), &record).unwrap();
+    let (_h, here) = store();
+    let built = chunk_bundle(&here, bundle.path(), 64 << 10).unwrap();
+    tag(&here, "vm", &built.manifest_digest).unwrap();
+    push(&here, &c, "vm", &r).unwrap();
+
+    let (_t, there) = store();
+    let pulled = pull(&there, &c, &r, "vm", Fetch::Lazy).unwrap();
+    assert_eq!(pulled.report.blobs, 3, "the config and the record's two chunks");
+    let out = tempfile::tempdir().unwrap();
+    write_lazy(&there, &pulled.loaded, out.path()).unwrap();
+    assert_eq!(fs::read(out.path().join("kiln.json")).unwrap(), record);
+    assert!(!out.path().join("memory").exists());
+    let index: LazyIndex = serde_json::from_slice(&fs::read(out.path().join("lazy.json")).unwrap()).unwrap();
+    assert_eq!(
+        index.files.keys().collect::<Vec<_>>(),
+        ["memory"],
+        "vmkit serves its own files only"
+    );
 }
