@@ -1490,11 +1490,22 @@ fn a_guest_goes_on_after_its_snapshots() {
     assert!(entropy.len() == 2 && entropy[0] != entropy[1]);
 }
 
-/// A failed snapshot leaves the run as it was, and its directory empty.
+/// A failed snapshot leaves the run as it was, and its directory empty. One asked for as
+/// soon as the guest runs waits for its last stage.
 #[test]
 fn a_failed_snapshot_leaves_the_guest_running() {
     let vm = fake(move |sock, _| {
-        let (mut c, out, err) = boot4(&sock);
+        let mut c = connect(&sock, port::CONTROL);
+        send(&mut c, GuestMessage::Hello(Hello { protocol: 4 }));
+        let _ = read_message::<_, HostMessage>(&mut c).unwrap();
+        let (out, err) = (connect(&sock, port::STDOUT), connect(&sock, port::STDERR));
+        for n in 3..=6 {
+            send(&mut c, GuestMessage::Stage(Stage { n }));
+        }
+        send(&mut c, GuestMessage::Running);
+        // The snapshot is asked for between the two.
+        std::thread::sleep(Duration::from_millis(300));
+        send(&mut c, GuestMessage::Stage(Stage { n: 7 }));
         await_suspend(&mut c);
         drop((out, err));
         send(&mut c, GuestMessage::Suspended);

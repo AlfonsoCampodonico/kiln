@@ -134,6 +134,11 @@ impl Protocol {
         self.link == Link::Up
     }
 
+    /// `Running` arrived, and the `Stage 7` that follows it at once has not yet.
+    pub fn settling(&self) -> bool {
+        self.running && self.stage < 7 && !self.terminal()
+    }
+
     /// `Suspended` arrived (or the guest was restored), and it is not back yet.
     pub fn away(&self) -> bool {
         matches!(self.link, Link::Down | Link::Resuming)

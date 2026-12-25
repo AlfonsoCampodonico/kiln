@@ -738,6 +738,8 @@ impl Session {
         if self.end.is_some() || self.killed_at.is_some() {
             return Err("the run has ended".into());
         }
+        // Its run counts as started from `Running` on, just before it can be suspended.
+        self.pump(SUSPEND_WAIT, |s| !s.proto.settling());
         // Nothing is asked of the guest before everything that could refuse has been checked.
         self.proto.clone().suspend().map_err(|e| refused(&e))?;
         if r.dest.exists() && std::fs::read_dir(&r.dest).map_or(true, |mut d| d.next().is_some()) {
