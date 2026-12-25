@@ -2,9 +2,6 @@
 //! `logs`, `stop`, `snapshot create`, `restore` and `fork` (agent sandbox design §6.3).
 //! What a run or a snapshot says is sanitised before printing (T8).
 
-use std::path::PathBuf;
-
-use anyhow::Result;
 use kiln_run::options::PortSpec;
 
 #[derive(clap::Args, Clone, Debug)]
@@ -81,11 +78,11 @@ mod linux {
     use std::ffi::OsString;
     use std::io::{Read, Write};
     use std::os::fd::AsFd;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, bail};
+    use anyhow::{Context, Result, bail};
     use kiln_proto::sanitize::clean_line;
     use kiln_run::console::Tailer;
     use kiln_run::control::{Client, ExecRequest};
