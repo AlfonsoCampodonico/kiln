@@ -139,6 +139,20 @@ pub struct NetOptions {
 }
 
 impl NetOptions {
+    /// No host port is published twice.
+    pub fn check(&self) -> Result<()> {
+        // The VM's namespace sees only the port, whatever address it was published on.
+        for (i, p) in self.publish.iter().enumerate() {
+            if self.publish[..i]
+                .iter()
+                .any(|q| q.protocol == p.protocol && q.host == p.host)
+            {
+                return Err(Error::invalid("-p", format!("host port {} is published twice", p.host)));
+            }
+        }
+        Ok(())
+    }
+
     /// Applies one `--egress` value: `restricted`, `deny-all`, `open` or `allow=CIDR`
     /// (repeatable; two different policies are an error).
     pub fn add_egress(&mut self, value: &str, policy_set: &mut bool) -> std::result::Result<(), String> {
@@ -170,6 +184,8 @@ impl NetOptions {
 pub struct RunOptions {
     /// A ref name or digest in the store.
     pub image: String,
+    /// `--name`: what other commands call the run, instead of its id.
+    pub name: Option<String>,
     pub vmm: VmmKind,
     pub cpus: u8,
     pub memory_mib: u32,
@@ -204,6 +220,7 @@ impl RunOptions {
     pub fn new(image: impl Into<String>) -> Self {
         Self {
             image: image.into(),
+            name: None,
             vmm: VmmKind::default(),
             cpus: DEFAULT_CPUS,
             memory_mib: DEFAULT_MEMORY_MIB,
@@ -228,6 +245,9 @@ impl RunOptions {
     /// Checks combinations that no single flag can: everything that does not need the
     /// image or the host.
     pub fn check(&self) -> Result<()> {
+        if let Some(name) = &self.name {
+            crate::runs::check_name(name)?;
+        }
         if self.kernel.is_some() && !self.allow_custom_kernel {
             return Err(Error::refused(
                 "--kernel boots a kernel kiln has not pinned; add --allow-custom-kernel to accept that",
@@ -251,15 +271,7 @@ impl RunOptions {
             return Err(Error::invalid("--cpus/--memory", "at least 1 vCPU and 64 MiB"));
         }
         if let Some(net) = &self.net {
-            // The VM's namespace sees only the port, whatever address it was published on.
-            for (i, p) in net.publish.iter().enumerate() {
-                if net.publish[..i]
-                    .iter()
-                    .any(|q| q.protocol == p.protocol && q.host == p.host)
-                {
-                    return Err(Error::invalid("-p", format!("host port {} is published twice", p.host)));
-                }
-            }
+            net.check()?;
         }
         Ok(())
     }

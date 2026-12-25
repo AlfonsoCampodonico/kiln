@@ -41,6 +41,13 @@ pub fn connect(events: Sender<Event>) -> Result<(Config, Instant, Vec<FileUpdate
     let config_at = Instant::now();
     EXIT.set(config.exit_method).expect("Config arrives once");
     let initial = first_files(&config, &mut reader)?;
+    read(reader, events)?;
+    Ok((config, config_at, initial))
+}
+
+/// Reads the host's messages into `events` until the connection fails or the host asks to
+/// suspend, which ends it.
+pub(super) fn read(mut reader: Vsock, events: Sender<Event>) -> Result<()> {
     std::thread::Builder::new()
         .name("control".into())
         .spawn(move || {
@@ -49,6 +56,10 @@ pub fn connect(events: Sender<Event>) -> Result<(Config, Instant, Vec<FileUpdate
                     // Caught by the next stage, or by the supervisor during stage 7.
                     Ok(Some(msg @ HostMessage::Config(_))) => {
                         (Event::Host(msg), Some("protocol violation: a second Config".into()))
+                    }
+                    Ok(Some(HostMessage::Suspend)) => {
+                        let _ = events.send(Event::Host(HostMessage::Suspend));
+                        return;
                     }
                     Ok(Some(msg)) => (Event::Host(msg), None),
                     Ok(None) => (Event::HostClosed, Some("the host closed the control connection".into())),
@@ -67,7 +78,7 @@ pub fn connect(events: Sender<Event>) -> Result<(Config, Instant, Vec<FileUpdate
             }
         })
         .context("spawn the control reader")?;
-    Ok((config, config_at, initial))
+    Ok(())
 }
 
 /// The host follows `Config` with each files volume's first generation, before any

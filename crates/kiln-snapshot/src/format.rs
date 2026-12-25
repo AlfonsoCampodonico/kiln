@@ -19,6 +19,11 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const BUNDLE_JSON: &str = "bundle.json";
 /// The chunk index a lazy pull writes (design §6.2).
 pub const LAZY_JSON: &str = "lazy.json";
+/// kiln's own record of a run (agent sandbox design §4). A lazy pull fetches it with the
+/// config, since a restore reads it before the VM exists.
+pub const KILN_JSON: &str = "kiln.json";
+/// The largest [`KILN_JSON`] a lazy pull fetches.
+pub const MAX_KILN_JSON: u64 = 4 << 20;
 /// The vmkit bundle format this version carries.
 pub const BUNDLE_VERSION: u64 = 1;
 

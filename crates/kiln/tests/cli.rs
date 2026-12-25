@@ -1182,3 +1182,64 @@ fn snapshot_push_refuses_a_bad_chunk_size_and_a_bad_bundle() {
         .failure()
         .stderr(predicate::str::contains("no snapshot named"));
 }
+
+/// The commands about live runs, where there is none to find (no KVM needed).
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_about_live_runs_without_one() {
+    let (home, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let k = |args: &[&str]| {
+        let mut c = kiln(home.path());
+        c.env("XDG_RUNTIME_DIR", runtime.path()).args(args);
+        c.assert()
+    };
+    k(&["ps", "--json"]).success().stdout("[]\n");
+    let gone = || predicate::str::contains("no run gone is live");
+    k(&["exec", "gone", "ls", "-l"]).code(125).stderr(gone());
+    for args in [
+        &["stop", "gone"][..],
+        &["logs", "gone"],
+        &["fork", "gone"],
+        &["snapshot", "create", "gone", "dir"],
+    ] {
+        k(args).code(1).stderr(gone());
+    }
+    k(&["fork", "-n", "2", "-p", "80:80", "gone"])
+        .code(1)
+        .stderr(predicate::str::contains("one copy"));
+    // A failure before the guest runs is the background run's, reported as in the foreground.
+    k(&["run", "-d", "missing"])
+        .code(125)
+        .stdout("")
+        .stderr(predicate::str::contains("no image named"));
+    k(&["run", "-d", "-t", "missing"]).code(125);
+    k(&["run", "--name", "a b", "missing"])
+        .code(125)
+        .stderr(predicate::str::contains("invalid --name"));
+}
+
+/// What a restore checks before it needs a VMM: a bundle is untrusted.
+#[cfg(target_os = "linux")]
+#[test]
+fn restore_refuses_what_kiln_did_not_snapshot() {
+    let (home, runtime) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let restore = |what: &std::ffi::OsStr| {
+        let mut c = kiln(home.path());
+        c.env("XDG_RUNTIME_DIR", runtime.path()).arg("restore").arg(what);
+        c.assert().code(125)
+    };
+    restore("missing".as_ref()).stderr(predicate::str::contains("neither a directory nor a snapshot"));
+    snapshot_bundle(dir.path(), "firecracker");
+    restore(dir.path().as_os_str());
+    let bundle = serde_json::json!({
+        "version": 1, "vmm": {"name": "firecracker", "version": "1.17.0"}, "arch": std::env::consts::ARCH,
+        "vcpus": 1, "memory_mib": 64, "net": false, "vsock": null, "disks": [],
+        "files": [{"name": "memory", "role": "memory"}],
+    });
+    let plain = tempfile::tempdir().unwrap();
+    std::fs::write(plain.path().join("bundle.json"), bundle.to_string()).unwrap();
+    restore(plain.path().as_os_str()).stderr(predicate::str::contains("has no kiln.json"));
+    std::fs::write(plain.path().join("kiln.json"), "{\"version\": 1, \"path\": \"/etc\"}").unwrap();
+    restore(plain.path().as_os_str()).stderr(predicate::str::contains("kiln.json: "));
+}

@@ -8,6 +8,7 @@
 
 mod build;
 mod control;
+mod gate;
 mod identity;
 mod process;
 mod relay;
@@ -15,6 +16,7 @@ mod root;
 mod seal;
 mod storage;
 mod supervise;
+mod suspend;
 pub mod sys;
 mod volumes;
 
@@ -92,12 +94,12 @@ fn boot() -> Result<()> {
     enter(5)?;
     identity::configure(&config)?;
     enter(6)?;
-    let started = process::start(&config, config_at, events)?;
+    let started = process::start(&config, config_at, events.clone())?;
     // A host that failed during this stage: its recorded reason, not a failed send.
     host_ok()?;
     send(&GuestMessage::Running)?;
     enter(7)?;
-    let exited = supervise::run(&config, started, &rx, &mut volumes)?;
+    let exited = supervise::run(config, started, &events, &rx, &mut volumes)?;
     // The scratch disk is synced and read-only before `Exited`: the host may end
     // the VM as soon as it has the message, and `Exited` means the disk is safe.
     storage::finish(&scratch);
@@ -221,8 +223,27 @@ fn fail(f: Failure) -> ! {
     end_vm()
 }
 
+/// How long the console's last output is waited for.
+const CONSOLE_WAIT: Duration = Duration::from_millis(500);
+
+/// Waits until what init wrote has left the serial console: a VM that ends takes with it
+/// what the kernel still buffers. On a thread, since a workload may have stopped the
+/// console's output for good.
+fn drain_console() {
+    let (done, drained) = std::sync::mpsc::channel();
+    let drain = move || {
+        // Not a terminal, or none: nothing is buffered.
+        let _ = rustix::termios::tcdrain(std::io::stderr());
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().spawn(drain).is_ok() {
+        let _ = drained.recv_timeout(CONSOLE_WAIT);
+    }
+}
+
 /// Syncs and ends the VM with `exitMethod`, or reboots before `Config`.
 fn end_vm() -> ! {
+    drain_console();
     rustix::fs::sync();
     let cmd = match EXIT.get() {
         Some(ExitMethod::Poweroff) => RebootCommand::PowerOff,

@@ -16,7 +16,9 @@ pub mod options;
 pub mod persist;
 pub mod prepare;
 pub mod protocol;
+pub mod record;
 pub mod rundir;
+pub mod runs;
 
 #[cfg(target_os = "linux")]
 mod linux;

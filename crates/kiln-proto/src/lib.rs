@@ -36,8 +36,8 @@ pub use exec::{
 pub use exit::{EXIT_CANNOT_INVOKE, EXIT_INFRA, EXIT_NOT_FOUND};
 pub use frame::{read_message, write_message};
 pub use message::{
-    Exited, GuestMessage, Hello, HostMessage, InitFailed, MAX_MESSAGE_BYTES, Message, STAGES, Shutdown, Signal, Stage,
-    WindowSize, stage_name,
+    ENTROPY_BYTES, Exited, GuestMessage, Hello, HostMessage, InitFailed, MAX_MESSAGE_BYTES, Message, Reconnect, Resume,
+    STAGES, Shutdown, Signal, Stage, WindowSize, stage_name,
 };
 pub use volume::{
     FileEntry, FileUpdate, MAX_VOLUME_BYTES, MAX_VOLUME_FILES, MAX_VOLUMES, Volume, VolumeFile, VolumeKind,
@@ -48,8 +48,11 @@ pub use volume::{
 /// [`Hello`], and the highest a host accepts (spec §9.8). Version 2 adds
 /// `Config.services`, `Config.readyTimeoutMs` and `Exited.service`; version 3
 /// adds build mode (`Config.mode`, `Config.disks`, `RunStep`, `Finish`,
-/// `StepExited`, `StepSealed`).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// `StepExited`, `StepSealed`); version 4 adds snapshots of a running guest (`Suspend`,
+/// `Suspended`, `Reconnect`, `Resume`).
+pub const PROTOCOL_VERSION: u32 = 4;
+/// The first version whose guest answers `Suspend`.
+pub const SUSPEND_VERSION: u32 = 4;
 /// The host's vsock CID; the guest connects to it.
 pub const HOST_CID: u32 = 2;
 /// The guest's vsock CID (spec §9.1).
