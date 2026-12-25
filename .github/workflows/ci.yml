@@ -189,12 +189,19 @@ jobs:
           vmkit=$(cargo metadata --locked --format-version 1 | jq -c '.packages[] | select(.name == "vmkit")')
           echo "dir=$(dirname "$(jq -r .manifest_path <<<"$vmkit")")" >> "$GITHUB_OUTPUT"
           echo "rev=$(jq -r .source <<<"$vmkit" | sed 's/.*#//')" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: kernel
         with:
           path: out/vmlinux-*-x86_64
           key: vmkit-kernel-x86_64-${{ steps.vmkit.outputs.rev }}
       - name: Build vmkit's kernel (cached per vmkit revision)
         run: ls out/vmlinux-*-x86_64 2>/dev/null || "${{ steps.vmkit.outputs.dir }}/kernels/build.sh" x86_64 out
+      # Here and not at the end, so that a failing test doesn't cost the next run the build.
+      - uses: actions/cache/save@v4
+        if: steps.kernel.outputs.cache-hit != 'true'
+        with:
+          path: out/vmlinux-*-x86_64
+          key: ${{ steps.kernel.outputs.cache-primary-key }}
       - name: Root tests of the file server and of kiln-init's pod mode
         shell: bash
         run: |
