@@ -133,10 +133,12 @@ pub fn run(config: &Config, events: Sender<Event>, rx: &Receiver<Event>) -> Resu
                 HostMessage::ExecStart(_)
                 | HostMessage::ExecSignal(_)
                 | HostMessage::ExecWindowSize(_)
-                | HostMessage::FileUpdate(_),
+                | HostMessage::FileUpdate(_)
+                | HostMessage::Suspend
+                | HostMessage::Resume(_),
             ) => {
                 return Err(Failure::msg(
-                    "protocol violation: an exec or file message in build mode",
+                    "protocol violation: an exec, file or suspend message in build mode",
                 ));
             }
             Event::Signal(SIGCHLD) => {
@@ -840,7 +842,7 @@ fn wait(pid: Pid, rx: &Receiver<Event>) -> Result<rustix::process::WaitStatus> {
                         HostMessage::Finish => "Finish",
                         HostMessage::Shutdown(_) => "Shutdown",
                         HostMessage::Config(_) => "Config",
-                        _ => "an exec or file message",
+                        _ => "an exec, file or suspend message",
                     }
                 )));
             }

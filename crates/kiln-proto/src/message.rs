@@ -119,6 +119,63 @@ pub struct WindowSize {
     pub cols: u16,
 }
 
+/// The guest is back after a `Suspend` (version 4): the first message of its new control
+/// connection, in the VM that was suspended or in one restored from its snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reconnect {
+    /// The version the guest speaks, as in `Hello`.
+    pub protocol: u32,
+}
+
+/// The bytes of [`Resume::entropy`].
+pub const ENTROPY_BYTES: usize = 64;
+
+/// The host's answer to `Reconnect` (version 4): what a guest must not share with another
+/// one restored from the same snapshot.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Resume {
+    pub hostname: String,
+    /// The wall clock, as seconds and nanoseconds since the epoch.
+    pub unix_secs: u64,
+    pub unix_nanos: u32,
+    /// [`ENTROPY_BYTES`] fresh random bytes for the kernel's pool, base64.
+    #[serde(with = "crate::build::base64")]
+    pub entropy: Vec<u8>,
+}
+
+/// The entropy stays out of logs.
+impl std::fmt::Debug for Resume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Resume {{ hostname: {:?}, unix: {}.{:09}, entropy: <{} bytes> }}",
+            self.hostname,
+            self.unix_secs,
+            self.unix_nanos,
+            self.entropy.len()
+        )
+    }
+}
+
+impl Resume {
+    fn validate(&self) -> Result<()> {
+        let bad = |what: String| Err(ProtoError::invalid("Resume", what));
+        if !crate::config::valid_hostname(&self.hostname) {
+            return bad(format!("hostname {:?}", self.hostname));
+        }
+        // Beyond the kernel's range (KTIME_SEC_MAX) clock_settime would fail.
+        if self.unix_secs > 9_000_000_000 || self.unix_nanos >= 1_000_000_000 {
+            return bad(format!("time {}.{}", self.unix_secs, self.unix_nanos));
+        }
+        if self.entropy.len() != ENTROPY_BYTES {
+            return bad(format!("{} bytes of entropy", self.entropy.len()));
+        }
+        Ok(())
+    }
+}
+
 /// A payload with no fields (`Running`): exactly `{}`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -140,6 +197,10 @@ pub enum GuestMessage {
     StepExited(StepExited),
     /// Version 3: the build step's diff is on the output disk.
     StepSealed(StepSealed),
+    /// Version 4: the last message before a snapshot; the guest has parked its output.
+    Suspended,
+    /// Version 4: the first message of a new control connection.
+    Reconnect(Reconnect),
 }
 
 /// Messages from the host.
@@ -157,6 +218,10 @@ pub enum HostMessage {
     RunStep(Box<RunStep>),
     /// Version 3: the build is over; sync and end the VM.
     Finish,
+    /// Version 4: close every connection, a snapshot may follow; then connect again.
+    Suspend,
+    /// Version 4: the answer to `Reconnect`.
+    Resume(Resume),
 }
 
 const HELLO: u8 = 1;
@@ -179,6 +244,11 @@ const RUN_STEP: u8 = 17;
 const FINISH: u8 = 18;
 const STEP_EXITED: u8 = 19;
 const STEP_SEALED: u8 = 20;
+// 21 to 25 are reserved.
+const SUSPEND: u8 = 26;
+const SUSPENDED: u8 = 27;
+const RECONNECT: u8 = 28;
+const RESUME: u8 = 29;
 
 fn type_name(ty: u8) -> Option<&'static str> {
     Some(match ty {
@@ -202,6 +272,10 @@ fn type_name(ty: u8) -> Option<&'static str> {
         FINISH => "Finish",
         STEP_EXITED => "StepExited",
         STEP_SEALED => "StepSealed",
+        SUSPEND => "Suspend",
+        SUSPENDED => "Suspended",
+        RECONNECT => "Reconnect",
+        RESUME => "Resume",
         _ => return None,
     })
 }
@@ -291,13 +365,20 @@ impl Message for GuestMessage {
             GuestMessage::ExecFailed(_) => EXEC_FAILED,
             GuestMessage::StepExited(_) => STEP_EXITED,
             GuestMessage::StepSealed(_) => STEP_SEALED,
+            GuestMessage::Suspended => SUSPENDED,
+            GuestMessage::Reconnect(_) => RECONNECT,
         }
     }
 
     fn validate(&self) -> Result<()> {
         match self {
             GuestMessage::Hello(h) if h.protocol == 0 => Err(ProtoError::invalid("Hello", "protocol 0")),
-            GuestMessage::Hello(_) | GuestMessage::Running => Ok(()),
+            GuestMessage::Reconnect(r) if r.protocol < 4 => {
+                Err(ProtoError::invalid("Reconnect", format!("protocol {}", r.protocol)))
+            }
+            GuestMessage::Hello(_) | GuestMessage::Running | GuestMessage::Suspended | GuestMessage::Reconnect(_) => {
+                Ok(())
+            }
             GuestMessage::Stage(s) => check_stage("Stage", s.n),
             GuestMessage::Exited(e) => {
                 check_code("Exited", e.signaled, e.code)?;
@@ -332,7 +413,8 @@ impl Message for GuestMessage {
         match self {
             GuestMessage::Hello(h) => json(h),
             GuestMessage::Stage(s) => json(s),
-            GuestMessage::Running => json(&Empty {}),
+            GuestMessage::Running | GuestMessage::Suspended => json(&Empty {}),
+            GuestMessage::Reconnect(r) => json(r),
             GuestMessage::Exited(e) => json(e),
             GuestMessage::InitFailed(f) => json(f),
             GuestMessage::ExecStarted(e) => json(e),
@@ -358,6 +440,11 @@ impl Message for GuestMessage {
             EXEC_FAILED => GuestMessage::ExecFailed(parse(ty, payload)?),
             STEP_EXITED => GuestMessage::StepExited(parse(ty, payload)?),
             STEP_SEALED => GuestMessage::StepSealed(parse(ty, payload)?),
+            SUSPENDED => {
+                parse::<Empty>(ty, payload)?;
+                GuestMessage::Suspended
+            }
+            RECONNECT => GuestMessage::Reconnect(parse(ty, payload)?),
             _ => return Err(wrong_direction(ty)),
         };
         msg.validate()?;
@@ -378,6 +465,8 @@ impl Message for HostMessage {
             HostMessage::FileUpdate(_) => FILE_UPDATE,
             HostMessage::RunStep(_) => RUN_STEP,
             HostMessage::Finish => FINISH,
+            HostMessage::Suspend => SUSPEND,
+            HostMessage::Resume(_) => RESUME,
         }
     }
 
@@ -398,9 +487,12 @@ impl Message for HostMessage {
             HostMessage::ExecWindowSize(w) => check_id("ExecWindowSize", w.id),
             HostMessage::FileUpdate(u) => u.validate(),
             HostMessage::RunStep(s) => s.validate(),
-            HostMessage::Signal(_) | HostMessage::Shutdown(_) | HostMessage::WindowSize(_) | HostMessage::Finish => {
-                Ok(())
-            }
+            HostMessage::Resume(r) => r.validate(),
+            HostMessage::Signal(_)
+            | HostMessage::Shutdown(_)
+            | HostMessage::WindowSize(_)
+            | HostMessage::Finish
+            | HostMessage::Suspend => Ok(()),
         }
     }
 
@@ -415,7 +507,8 @@ impl Message for HostMessage {
             HostMessage::ExecWindowSize(w) => json(w),
             HostMessage::FileUpdate(u) => json(u),
             HostMessage::RunStep(s) => json(s),
-            HostMessage::Finish => json(&Empty {}),
+            HostMessage::Finish | HostMessage::Suspend => json(&Empty {}),
+            HostMessage::Resume(r) => json(r),
         }
     }
 
@@ -434,6 +527,11 @@ impl Message for HostMessage {
                 parse::<Empty>(ty, payload)?;
                 HostMessage::Finish
             }
+            SUSPEND => {
+                parse::<Empty>(ty, payload)?;
+                HostMessage::Suspend
+            }
+            RESUME => HostMessage::Resume(parse(ty, payload)?),
             _ => return Err(wrong_direction(ty)),
         };
         msg.validate()?;
@@ -561,6 +659,56 @@ mod tests {
         assert!(HostMessage::decode(19, br#"{"id":2,"code":0}"#).is_err());
         assert!(GuestMessage::decode(17, b"{}").is_err());
         assert!(GuestMessage::decode(19, br#"{"id":2}"#).is_err());
+    }
+
+    #[test]
+    fn suspend_messages_have_their_own_types_and_directions() {
+        assert_eq!(HostMessage::decode(26, b"{}").unwrap(), HostMessage::Suspend);
+        assert_eq!(GuestMessage::decode(27, b"{}").unwrap(), GuestMessage::Suspended);
+        let back = GuestMessage::Reconnect(Reconnect { protocol: 4 });
+        assert_eq!(GuestMessage::decode(28, &back.payload()).unwrap(), back);
+        assert!(GuestMessage::decode(28, br#"{"protocol":3}"#).is_err());
+        assert!(HostMessage::decode(27, b"{}").is_err());
+        assert!(GuestMessage::decode(26, b"{}").is_err());
+        for reserved in 21..=25 {
+            assert!(matches!(
+                HostMessage::decode(reserved, b"{}"),
+                Err(ProtoError::UnknownType(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn resume_is_checked_and_keeps_its_entropy_out_of_logs() {
+        let good = Resume {
+            hostname: "again".into(),
+            unix_secs: 1_800_000_000,
+            unix_nanos: 5,
+            entropy: vec![0xab; ENTROPY_BYTES],
+        };
+        let msg = HostMessage::Resume(good.clone());
+        assert_eq!(HostMessage::decode(29, &msg.payload()).unwrap(), msg);
+        assert!(!format!("{msg:?}").contains("171"), "{msg:?}");
+        for bad in [
+            Resume {
+                hostname: "-x".into(),
+                ..good.clone()
+            },
+            Resume {
+                unix_secs: u64::MAX,
+                ..good.clone()
+            },
+            Resume {
+                unix_nanos: 1_000_000_000,
+                ..good.clone()
+            },
+            Resume {
+                entropy: vec![1; 8],
+                ..good
+            },
+        ] {
+            assert!(HostMessage::Resume(bad.clone()).validate().is_err(), "{bad:?}");
+        }
     }
 
     #[test]

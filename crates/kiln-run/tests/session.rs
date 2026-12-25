@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiln_proto::{
-    Config, EXIT_INFRA, ExitMethod, Exited, GuestMessage, Hello, HostMessage, InitFailed, Process, Ready, Scratch,
-    Service, Shutdown, Stage, WindowSize, port, read_message, write_message,
+    Config, EXIT_INFRA, ExitMethod, Exited, GuestMessage, Hello, HostMessage, InitFailed, Process, Ready, Reconnect,
+    Resume, Scratch, Service, Shutdown, Stage, WindowSize, port, read_message, write_message,
 };
 use kiln_run::{EXIT_KILLED, Session, SessionOptions, Streams};
 use vmkit::{Capabilities, EndReason, SnapshotBundle, Vm, VmEnd};
@@ -173,8 +173,14 @@ impl Vm for FakeVm {
         }
     }
 
-    fn snapshot(&mut self, _dest: &Path) -> vmkit::Result<SnapshotBundle> {
-        Err(vmkit::Error::Unsupported("snapshots of the fake VM"))
+    /// Fails, leaving a partial file, when `dest` is called `broken`.
+    fn snapshot(&mut self, dest: &Path) -> vmkit::Result<SnapshotBundle> {
+        std::fs::create_dir_all(dest)?;
+        std::fs::write(dest.join("memory"), b"m")?;
+        if dest.ends_with("broken") {
+            return Err(vmkit::Error::Unsupported("a broken snapshot"));
+        }
+        Ok(SnapshotBundle { dir: dest.into() })
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -859,14 +865,14 @@ fn bad_frames_are_violations() {
     }
     let vm = fake(|sock, killed| {
         let mut c = connect(&sock, port::CONTROL);
-        send(&mut c, GuestMessage::Hello(Hello { protocol: 4 }));
+        send(&mut c, GuestMessage::Hello(Hello { protocol: 5 }));
         wait_killed(&killed);
     });
     let (st, _) = streams(None);
     let o = Session::start(vm, config(), st, opts()).unwrap().finish_within(LIMIT);
     assert_eq!(
         o.violation.as_deref(),
-        Some("unsupported guest protocol 4 (this kiln speaks 1 to 3)")
+        Some("unsupported guest protocol 5 (this kiln speaks 1 to 4)")
     );
 }
 
@@ -1382,4 +1388,320 @@ fn the_host_closes_control_after_the_final_message() {
         );
         assert_eq!(after, Ok(0), "the host did not close its side after the final message");
     }
+}
+
+/// The suspendable guest: boots with protocol version 4.
+fn boot4(sock: &Path) -> (UnixStream, UnixStream, UnixStream) {
+    let mut c = connect(sock, port::CONTROL);
+    send(&mut c, GuestMessage::Hello(Hello { protocol: 4 }));
+    let reply = read_message::<_, HostMessage>(&mut c).unwrap();
+    assert!(matches!(reply, Some(HostMessage::Config(_))), "{reply:?}");
+    let (out, err) = (connect(sock, port::STDOUT), connect(sock, port::STDERR));
+    boot(&mut c);
+    (c, out, err)
+}
+
+/// `Reconnect` until the host answers `Resume`, as kiln-init does.
+fn come_back(sock: &Path) -> (UnixStream, Resume) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(Instant::now() < deadline, "the host never answered");
+        let Ok(mut c) = UnixStream::connect(format!("{}_{}", sock.display(), port::CONTROL)) else {
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        };
+        send(&mut c, GuestMessage::Reconnect(Reconnect { protocol: 4 }));
+        match read_message::<_, HostMessage>(&mut c) {
+            Ok(Some(HostMessage::Resume(r))) => return (c, r),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+fn await_suspend(c: &mut UnixStream) {
+    let m = read_message::<_, HostMessage>(c).unwrap();
+    assert!(matches!(m, Some(HostMessage::Suspend)), "{m:?}");
+}
+
+/// Runs the session on a thread while `f` drives it through its handle.
+fn drive<T>(s: Session, f: impl FnOnce(kiln_run::Handle) -> T) -> (kiln_run::Outcome, T) {
+    let handle = s.handle();
+    std::thread::scope(|scope| {
+        let session = scope.spawn(move || s.finish_within(LIMIT));
+        let r = f(handle);
+        (session.join().unwrap(), r)
+    })
+}
+
+/// Agent sandbox design §3.1: output from before, during and after two snapshots arrives
+/// once and in order, on new connections; a connection given up on is no violation; what
+/// the host sent meanwhile arrives afterwards.
+#[test]
+fn a_guest_goes_on_after_its_snapshots() {
+    let entropy = Arc::new(Mutex::new(Vec::new()));
+    let seen = entropy.clone();
+    let vm = fake(move |sock, _| {
+        let (mut c, mut out, mut err) = boot4(&sock);
+        for n in 0..2 {
+            out.write_all(format!("before {n}\n").as_bytes()).unwrap();
+            await_suspend(&mut c);
+            out.write_all(format!("parked {n}\n").as_bytes()).unwrap();
+            drop((out, err));
+            send(&mut c, GuestMessage::Suspended);
+            drop(c);
+            if n == 1 {
+                // Reset right after the snapshot: once before and once after the answer.
+                drop(connect(&sock, port::CONTROL));
+                drop(come_back(&sock));
+            }
+            let (again, r) = come_back(&sock);
+            c = again;
+            assert_eq!(r.hostname, "h");
+            seen.lock().unwrap().push(r.entropy);
+            send(&mut c, GuestMessage::Running);
+            (out, err) = (connect(&sock, port::STDOUT), connect(&sock, port::STDERR));
+        }
+        let m = read_message::<_, HostMessage>(&mut c).unwrap();
+        assert!(matches!(m, Some(HostMessage::Signal(_))), "{m:?}");
+        out.write_all(b"after\n").unwrap();
+        drop((out, err));
+        exited(&mut c, 3);
+    });
+    let (st, io) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::start(vm, config(), st, opts()).unwrap();
+    assert!(s.wait_running());
+    let (o, _) = drive(s, |h| {
+        for n in ["one", "two"] {
+            let taken = h.snapshot(&dir.path().join(n), false).unwrap();
+            assert_eq!(taken.protocol, 4);
+            assert!(taken.bundle.dir.join("memory").exists());
+        }
+        h.signal(10);
+    });
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 3), "{o:?}");
+    assert_eq!(io.out.bytes(), b"before 0\nparked 0\nbefore 1\nparked 1\nafter\n");
+    let entropy = entropy.lock().unwrap();
+    assert!(entropy.len() == 2 && entropy[0] != entropy[1]);
+}
+
+/// A failed snapshot leaves the run as it was, and its directory empty.
+#[test]
+fn a_failed_snapshot_leaves_the_guest_running() {
+    let vm = fake(move |sock, _| {
+        let (mut c, out, err) = boot4(&sock);
+        await_suspend(&mut c);
+        drop((out, err));
+        send(&mut c, GuestMessage::Suspended);
+        drop(c);
+        let (mut c, _) = come_back(&sock);
+        send(&mut c, GuestMessage::Running);
+        exited(&mut c, 0);
+    });
+    let (st, _) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::start(vm, config(), st, opts()).unwrap();
+    assert!(s.wait_running());
+    let (o, why) = drive(s, |h| h.snapshot(&dir.path().join("broken"), false).unwrap_err());
+    assert!(why.contains("a broken snapshot"), "{why}");
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
+    assert_eq!(std::fs::read_dir(dir.path().join("broken")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_guest_that_cannot_be_snapshotted_is_refused_and_not_told() {
+    let cases: [(Config, u32, &str); 3] = [
+        (config(), 3, "protocol version 3"),
+        (
+            Config {
+                interactive: true,
+                ..config()
+            },
+            4,
+            "stdin is connected",
+        ),
+        (
+            Config {
+                tty: Some(WindowSize { rows: 24, cols: 80 }),
+                ..config()
+            },
+            4,
+            "terminal",
+        ),
+    ];
+    for (config, version, want) in cases {
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let vm = fake(move |sock, _| {
+            let mut c = connect(&sock, port::CONTROL);
+            send(&mut c, GuestMessage::Hello(Hello { protocol: version }));
+            read_message::<_, HostMessage>(&mut c).unwrap();
+            boot(&mut c);
+            let _ = wait.recv();
+            exited(&mut c, 0);
+            // Nothing came before the host closed its side.
+            assert_eq!(read_message::<_, HostMessage>(&mut c).unwrap(), None);
+        });
+        let (st, _) = streams(None);
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::start(vm, config, st, opts()).unwrap();
+        assert!(s.wait_running());
+        let (o, why) = drive(s, |h| {
+            // `Running` came, stage 7 may be on its way.
+            std::thread::sleep(Duration::from_millis(100));
+            let why = h.snapshot(&dir.path().join("x"), false).unwrap_err();
+            drop(done);
+            why
+        });
+        assert!(why.contains(want), "{why}");
+        assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
+        assert!(!dir.path().join("x").exists());
+    }
+}
+
+/// The main process may end just as the host asks.
+#[test]
+fn a_guest_that_ends_instead_reports_its_exit() {
+    let vm = fake(move |sock, _| {
+        let (mut c, out, err) = boot4(&sock);
+        await_suspend(&mut c);
+        drop((out, err));
+        exited(&mut c, 9);
+    });
+    let (st, _) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::start(vm, config(), st, opts()).unwrap();
+    assert!(s.wait_running());
+    let (o, why) = drive(s, |h| h.snapshot(&dir.path().join("x"), false).unwrap_err());
+    assert!(why.contains("ended"), "{why}");
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 9), "{o:?}");
+}
+
+#[test]
+fn stopping_after_the_snapshot_kills_the_vm() {
+    let vm = fake(move |sock, killed| {
+        let (mut c, out, err) = boot4(&sock);
+        await_suspend(&mut c);
+        drop((out, err));
+        send(&mut c, GuestMessage::Suspended);
+        drop(c);
+        wait_killed(&killed);
+    });
+    let (st, _) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::start(vm, config(), st, opts()).unwrap();
+    assert!(s.wait_running());
+    let (o, r) = drive(s, |h| h.snapshot(&dir.path().join("x"), true));
+    r.unwrap();
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, EXIT_KILLED), "{o:?}");
+}
+
+/// A guest that never comes back is killed, after the boot timeout.
+#[test]
+fn a_guest_that_stays_away_is_killed() {
+    let vm = fake(move |sock, killed| {
+        let (mut c, out, err) = boot4(&sock);
+        await_suspend(&mut c);
+        drop((out, err));
+        send(&mut c, GuestMessage::Suspended);
+        drop(c);
+        wait_killed(&killed);
+    });
+    let (st, _) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let opts = SessionOptions {
+        boot_timeout: Duration::from_secs(1),
+        ..opts()
+    };
+    let mut s = Session::start(vm, config(), st, opts).unwrap();
+    assert!(s.wait_running());
+    let (o, r) = drive(s, |h| h.snapshot(&dir.path().join("x"), false));
+    r.unwrap();
+    let why = o.violation.unwrap();
+    assert!(why.contains("did not connect again within 1s"), "{why}");
+}
+
+/// The host of a restored guest: no `Hello`, no `Config`, and the new name.
+#[test]
+fn a_restored_guest_is_resumed() {
+    let guest = move |sock: PathBuf, _| {
+        let (mut c, r) = come_back(&sock);
+        assert_eq!(r.hostname, "copy");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(now.as_secs() - r.unix_secs < 10);
+        send(&mut c, GuestMessage::Running);
+        connect(&sock, port::STDOUT).write_all(b"again\n").unwrap();
+        exited(&mut c, 4);
+    };
+    let mut vm = fake(guest);
+    // The fake's resume does nothing, so its guest runs from here.
+    vm.start().unwrap();
+    let (st, io) = streams(None);
+    let config = Config {
+        hostname: "copy".into(),
+        ..config()
+    };
+    let opts = SessionOptions {
+        restored: Some(4),
+        ..opts()
+    };
+    let mut s = Session::start(vm, config, st, opts).unwrap();
+    assert!(s.wait_running());
+    let o = s.finish_within(LIMIT);
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 4), "{o:?}");
+    assert_eq!(io.out.bytes(), b"again\n");
+}
+
+/// A restored guest that boots instead is not the one that was snapshotted.
+#[test]
+fn hello_from_a_restored_guest_is_a_violation() {
+    let mut vm = fake(|sock, killed| {
+        let mut c = connect(&sock, port::CONTROL);
+        send(&mut c, GuestMessage::Hello(Hello { protocol: 4 }));
+        wait_killed(&killed);
+    });
+    vm.start().unwrap();
+    let (st, _) = streams(None);
+    let opts = SessionOptions {
+        restored: Some(4),
+        ..opts()
+    };
+    let o = Session::start(vm, config(), st, opts).unwrap().finish_within(LIMIT);
+    assert!(o.violation.unwrap().contains("Hello from a suspended guest"));
+}
+
+/// A guest too slow for the snapshot fails it, but is let back in once it has closed its
+/// connections, and the next snapshot works.
+#[test]
+fn a_guest_that_parks_too_late_comes_back_all_the_same() {
+    let vm = fake(move |sock, _| {
+        let (mut c, mut out, mut err) = boot4(&sock);
+        for late in [true, false] {
+            await_suspend(&mut c);
+            if late {
+                std::thread::sleep(Duration::from_millis(10_500));
+            }
+            drop((out, err));
+            send(&mut c, GuestMessage::Suspended);
+            drop(c);
+            (c, _) = come_back(&sock);
+            send(&mut c, GuestMessage::Running);
+            (out, err) = (connect(&sock, port::STDOUT), connect(&sock, port::STDERR));
+        }
+        drop((out, err));
+        exited(&mut c, 0);
+    });
+    let (st, _) = streams(None);
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::start(vm, config(), st, opts()).unwrap();
+    assert!(s.wait_running());
+    let (o, why) = drive(s, |h| {
+        let why = h.snapshot(&dir.path().join("a"), false).unwrap_err();
+        std::thread::sleep(Duration::from_secs(1));
+        h.snapshot(&dir.path().join("b"), false).unwrap();
+        why
+    });
+    assert!(why.contains("did not close its connections within 10s"), "{why}");
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
 }

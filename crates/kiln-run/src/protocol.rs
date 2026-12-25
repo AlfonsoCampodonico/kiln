@@ -13,13 +13,19 @@
 //! reported. So a guest gets at most nine messages accepted, and the host's
 //! memory for a session stays bounded whatever the guest sends.
 //!
+//! At stage 7 the host may suspend the guest for a snapshot (agent sandbox design §3):
+//! [`Protocol::suspend`], then the guest's `Suspended` ends its connection, `Reconnect`
+//! opens a new one, and `Running` says the guest is running again. A connection that fails
+//! before that `Running` is followed by another `Reconnect`. The host of a restored guest
+//! starts in the middle of that ([`Protocol::resumed`]).
+//!
 //! Versions (spec §9.8): the guest's `Hello` names the highest version it
 //! speaks; the host accepts 1 to [`PROTOCOL_VERSION`]. A guest may use only what
 //! its version defines (`Exited.service` needs 2, and must name one of the run's
 //! services), and the host sends only what that version defines: a run whose
 //! `Config` needs more ends before `Config` is sent ([`version_refusal`]).
 
-use kiln_proto::{Config, EXIT_INFRA, Exited, GuestMessage, InitFailed, PROTOCOL_VERSION};
+use kiln_proto::{Config, EXIT_INFRA, Exited, GuestMessage, InitFailed, PROTOCOL_VERSION, SUSPEND_VERSION};
 
 /// Why a message was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +48,25 @@ pub enum Accepted {
     Ignored,
     /// An exec message, in sequence: the exec registry checks its id and state.
     Exec,
+    /// `Suspended`: the guest closes this connection, and will open another.
+    Suspended,
+    /// `Reconnect`: the host answers it with `Resume`.
+    Reconnect,
+    /// `Running` on a new connection: the guest is running again.
+    Resumed,
+}
+
+/// The state of the control connection around a snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Link {
+    #[default]
+    Up,
+    /// The host sent `Suspend`.
+    Suspending,
+    /// `Suspended` arrived, or the guest was restored: only `Reconnect` may come.
+    Down,
+    /// `Reconnect` arrived: only `Running` may come (or another `Reconnect`).
+    Resuming,
 }
 
 /// What the guest has reported so far.
@@ -55,6 +80,7 @@ pub struct Protocol {
     /// The highest stage reported (2 once `Hello` arrived: it stands for stage 2).
     stage: u8,
     running: bool,
+    link: Link,
     exited: Option<Exited>,
     failed: Option<InitFailed>,
 }
@@ -68,6 +94,51 @@ impl Protocol {
         }
     }
 
+    /// The session of a guest restored from a snapshot, which spoke `version` when it was
+    /// suspended: its first message is `Reconnect`.
+    pub fn resumed(config: &Config, version: u32) -> Self {
+        Self {
+            version,
+            hello: true,
+            stage: 7,
+            running: true,
+            link: Link::Down,
+            ..Self::new(config)
+        }
+    }
+
+    /// The host is about to send `Suspend`; fails when this guest cannot take it now.
+    pub fn suspend(&mut self) -> Result<(), String> {
+        if self.version != 0 && self.version < SUSPEND_VERSION {
+            return Err(format!(
+                "the guest's kiln-init speaks protocol version {}, and snapshots need {SUSPEND_VERSION}: \
+                 run the image with a kiln-init from this kiln release",
+                self.version
+            ));
+        }
+        if self.terminal() {
+            return Err("the guest is ending".into());
+        }
+        if self.stage != 7 {
+            return Err("the guest is still starting".into());
+        }
+        if self.link != Link::Up {
+            return Err("the guest is already suspended".into());
+        }
+        self.link = Link::Suspending;
+        Ok(())
+    }
+
+    /// The guest is connected and may be sent messages.
+    pub fn linked(&self) -> bool {
+        self.link == Link::Up
+    }
+
+    /// `Suspended` arrived (or the guest was restored), and it is not back yet.
+    pub fn away(&self) -> bool {
+        matches!(self.link, Link::Down | Link::Resuming)
+    }
+
     /// Checks `msg` against the sequence and records it.
     pub fn accept(&mut self, msg: &GuestMessage) -> Result<Accepted, Violation> {
         let v = |s: String| Err(Violation(s));
@@ -77,6 +148,31 @@ impl Protocol {
         }
         if self.terminal() {
             return v(format!("{} after the guest's final message", name(msg)));
+        }
+        match (self.link, msg) {
+            // Until `Suspended` the guest may still end by itself.
+            (Link::Up, GuestMessage::Suspended | GuestMessage::Reconnect(_)) => {
+                return v(format!("{} without Suspend", name(msg)));
+            }
+            (Link::Suspending, GuestMessage::Suspended) => {
+                self.link = Link::Down;
+                return Ok(Accepted::Suspended);
+            }
+            (Link::Down | Link::Resuming, GuestMessage::Reconnect(r)) => {
+                if r.protocol != self.version {
+                    return v(format!("Reconnect names protocol {}, not {}", r.protocol, self.version));
+                }
+                self.link = Link::Resuming;
+                return Ok(Accepted::Reconnect);
+            }
+            (Link::Resuming, GuestMessage::Running) => {
+                self.link = Link::Up;
+                return Ok(Accepted::Resumed);
+            }
+            (Link::Down | Link::Resuming, _) => {
+                return v(format!("{} from a suspended guest", name(msg)));
+            }
+            (Link::Up | Link::Suspending, _) => {}
         }
         match msg {
             GuestMessage::Hello(h) => {
@@ -143,6 +239,9 @@ impl Protocol {
             }
             GuestMessage::StepExited(_) | GuestMessage::StepSealed(_) => {
                 return v(format!("{} outside build mode", name(msg)));
+            }
+            GuestMessage::Suspended | GuestMessage::Reconnect(_) => {
+                return v(format!("{} out of order", name(msg)));
             }
         }
         Ok(Accepted::Recorded)
@@ -218,6 +317,8 @@ fn name(msg: &GuestMessage) -> &'static str {
         GuestMessage::ExecFailed(_) => "ExecFailed",
         GuestMessage::StepExited(_) => "StepExited",
         GuestMessage::StepSealed(_) => "StepSealed",
+        GuestMessage::Suspended => "Suspended",
+        GuestMessage::Reconnect(_) => "Reconnect",
     }
 }
 
@@ -275,7 +376,7 @@ mod tests {
 
     #[test]
     fn versions_one_and_two_are_accepted_and_the_config_needs_its_own() {
-        for v in [1, 2, 3] {
+        for v in [1, 2, 3, 4] {
             let mut p = Protocol::default();
             assert_eq!(
                 p.accept(&GuestMessage::Hello(Hello { protocol: v })),
@@ -284,9 +385,9 @@ mod tests {
             assert_eq!(p.version(), v);
         }
         let mut p = Protocol::default();
-        let why = p.accept(&GuestMessage::Hello(Hello { protocol: 4 })).unwrap_err();
+        let why = p.accept(&GuestMessage::Hello(Hello { protocol: 5 })).unwrap_err();
         assert!(
-            why.0.contains("unsupported guest protocol 4 (this kiln speaks 1 to 3)"),
+            why.0.contains("unsupported guest protocol 5 (this kiln speaks 1 to 4)"),
             "{why}"
         );
         assert_eq!(version_refusal(1, &config(&[])), None);
@@ -497,8 +598,72 @@ mod tests {
             let (at, why) = run(msgs).unwrap_err();
             assert_eq!(at, msgs.len() - 1, "{msgs:?}: {why}");
         }
-        let (_, why) = run(&[GuestMessage::Hello(Hello { protocol: 4 })]).unwrap_err();
-        assert!(why.0.contains("unsupported guest protocol 4"), "{why}");
+        let (_, why) = run(&[GuestMessage::Hello(Hello { protocol: 5 })]).unwrap_err();
+        assert!(why.0.contains("unsupported guest protocol 5"), "{why}");
+    }
+
+    /// A guest at stage 7 that speaks `version`.
+    fn booted(version: u32) -> Protocol {
+        run(&[
+            GuestMessage::Hello(Hello { protocol: version }),
+            stage(6),
+            GuestMessage::Running,
+            stage(7),
+        ])
+        .unwrap()
+    }
+
+    fn back() -> GuestMessage {
+        GuestMessage::Reconnect(kiln_proto::Reconnect { protocol: 4 })
+    }
+
+    #[test]
+    fn a_guest_is_suspended_and_comes_back() {
+        let mut p = booted(4);
+        for _ in 0..2 {
+            assert!(p.accept(&GuestMessage::Suspended).is_err() && p.accept(&back()).is_err());
+            p.suspend().unwrap();
+            assert!(!p.linked() && p.suspend().is_err());
+            assert_eq!(p.accept(&GuestMessage::Suspended), Ok(Accepted::Suspended));
+            for wrong in [exited(0), GuestMessage::Running, stage(7), failed(7, None)] {
+                assert!(p.accept(&wrong).is_err(), "{wrong:?} while suspended");
+            }
+            // The first connection may fail before `Running`: the guest starts over.
+            assert_eq!(p.accept(&back()), Ok(Accepted::Reconnect));
+            assert_eq!(p.accept(&back()), Ok(Accepted::Reconnect));
+            assert_eq!(p.accept(&GuestMessage::Running), Ok(Accepted::Resumed));
+            assert!(p.linked());
+        }
+        assert_eq!(p.accept(&exited(3)), Ok(Accepted::Recorded));
+        assert_eq!(p.exit_code(), 3);
+    }
+
+    #[test]
+    fn a_guest_may_end_instead_of_being_suspended() {
+        let mut p = booted(4);
+        p.suspend().unwrap();
+        assert_eq!(p.accept(&exited(0)), Ok(Accepted::Recorded));
+        assert!(p.suspend().unwrap_err().contains("ending"));
+    }
+
+    #[test]
+    fn only_a_running_guest_that_knows_how_is_suspended() {
+        assert!(booted(3).suspend().unwrap_err().contains("version 3"));
+        assert!(run(&[hello()]).unwrap().suspend().is_err());
+        assert!(Protocol::default().suspend().unwrap_err().contains("starting"));
+    }
+
+    #[test]
+    fn a_restored_guest_starts_with_reconnect() {
+        let mut p = Protocol::resumed(&config(&["php-fpm"]), 4);
+        assert!(p.running() && !p.linked());
+        assert!(p.clone().accept(&hello()).is_err());
+        let other = GuestMessage::Reconnect(kiln_proto::Reconnect { protocol: 5 });
+        assert!(p.clone().accept(&other).is_err());
+        p.accept(&back()).unwrap();
+        p.accept(&GuestMessage::Running).unwrap();
+        p.accept(&service_exited("php-fpm", 70)).unwrap();
+        assert_eq!(p.exit_code(), 70);
     }
 
     #[test]

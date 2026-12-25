@@ -8,6 +8,7 @@
 
 mod build;
 mod control;
+mod gate;
 mod identity;
 mod process;
 mod relay;
@@ -15,6 +16,7 @@ mod root;
 mod seal;
 mod storage;
 mod supervise;
+mod suspend;
 pub mod sys;
 mod volumes;
 
@@ -92,12 +94,12 @@ fn boot() -> Result<()> {
     enter(5)?;
     identity::configure(&config)?;
     enter(6)?;
-    let started = process::start(&config, config_at, events)?;
+    let started = process::start(&config, config_at, events.clone())?;
     // A host that failed during this stage: its recorded reason, not a failed send.
     host_ok()?;
     send(&GuestMessage::Running)?;
     enter(7)?;
-    let exited = supervise::run(&config, started, &rx, &mut volumes)?;
+    let exited = supervise::run(config, started, &events, &rx, &mut volumes)?;
     // The scratch disk is synced and read-only before `Exited`: the host may end
     // the VM as soon as it has the message, and `Exited` means the disk is safe.
     storage::finish(&scratch);

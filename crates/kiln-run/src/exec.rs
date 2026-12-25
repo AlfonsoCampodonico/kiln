@@ -8,13 +8,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::sync::mpsc::Sender;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use kiln_proto::{ExecStream, GuestMessage, MAX_EXECS};
 
 /// The exit code reported for an exec the VM's end cut short (killed, as runc reports
 /// the execs of a container whose init died).
 pub const EXEC_KILLED: i32 = 137;
+
+/// How long starting an exec waits for a snapshot to be over.
+const FROZEN_WAIT: Duration = Duration::from_secs(120);
 
 /// Where an exec's events go, with its id.
 pub type ExecReport = Sender<(u32, ExecEvent)>;
@@ -86,8 +90,17 @@ impl Entry {
 #[derive(Default)]
 pub struct Execs {
     map: Mutex<BTreeMap<u32, Entry>>,
+    /// Whether an exec may be added. Locked before `map` where both are.
+    door: Mutex<Door>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Door {
     /// The VM has ended: no exec is added any more.
-    ended: Mutex<bool>,
+    ended: bool,
+    /// The guest is suspended: adding one waits.
+    frozen: bool,
 }
 
 impl Execs {
@@ -95,11 +108,40 @@ impl Execs {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Records an exec the host is about to start. Refused for a reused id, beyond
-    /// [`MAX_EXECS`] at once, and once the VM has ended.
+    fn door(&self) -> MutexGuard<'_, Door> {
+        self.door.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Holds new execs back for a snapshot; refused while one runs.
+    pub fn freeze(&self) -> Result<(), String> {
+        let mut door = self.door();
+        match self.lock().len() {
+            0 => {}
+            1 => return Err("an exec is running in the guest".into()),
+            n => return Err(format!("{n} execs are running in the guest")),
+        }
+        door.frozen = true;
+        Ok(())
+    }
+
+    /// Lets execs start again.
+    pub fn thaw(&self) {
+        self.door().frozen = false;
+        self.changed.notify_all();
+    }
+
+    /// Records an exec the host is about to start, once no snapshot is being taken. Refused
+    /// for a reused id, beyond [`MAX_EXECS`] at once, and once the VM has ended.
     pub fn add(&self, id: u32, tty: bool, streams: ExecStreams, report: ExecReport) -> Result<(), String> {
-        if *self.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+        let (door, wait) = self
+            .changed
+            .wait_timeout_while(self.door(), FROZEN_WAIT, |d| d.frozen && !d.ended)
+            .unwrap_or_else(|e| e.into_inner());
+        if door.ended {
             return Err("the VM has ended".into());
+        }
+        if wait.timed_out() {
+            return Err("a snapshot of the guest is taking too long".into());
         }
         let mut map = self.lock();
         if id == 0 || map.contains_key(&id) {
@@ -204,7 +246,9 @@ impl Execs {
     /// The VM has ended: every exec not yet reported ends now (one that never started
     /// fails, the others are killed).
     pub fn end(&self) {
-        *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        let mut door = self.door();
+        door.ended = true;
+        self.changed.notify_all();
         let mut map = self.lock();
         for (id, e) in std::mem::take(&mut *map) {
             match e.state {
@@ -319,6 +363,24 @@ mod tests {
         let failed = GuestMessage::ExecFailed(ExecFailed::new(1, None, "x"));
         assert!(x.guest(&failed).is_err(), "failed after started");
         assert!(x.guest(&started(7)).is_err());
+    }
+
+    #[test]
+    fn a_frozen_guest_holds_new_execs_back() {
+        let (x, tx, _rx) = execs();
+        x.add(1, false, streams(false), tx.clone()).unwrap();
+        assert!(x.freeze().unwrap_err().contains("an exec is running"));
+        x.guest(&GuestMessage::ExecFailed(ExecFailed::new(1, None, "x")))
+            .unwrap();
+        x.freeze().unwrap();
+        std::thread::scope(|s| {
+            let added = s.spawn(|| x.add(2, false, streams(false), tx.clone()));
+            std::thread::sleep(Duration::from_millis(50));
+            assert!(x.is_empty() && !added.is_finished());
+            x.thaw();
+            added.join().unwrap().unwrap();
+        });
+        assert_eq!(x.len(), 1);
     }
 
     #[test]
