@@ -183,7 +183,7 @@ enum Cmd {
     },
     /// Remove blobs and cache entries no tag reaches.
     Gc,
-    /// Push, pull and inspect VM snapshots (vmkit bundles as chunked OCI artifacts).
+    /// Take, push, pull and inspect VM snapshots (vmkit bundles as chunked OCI artifacts).
     Snapshot {
         #[command(subcommand)]
         cmd: snapshot_cmd::SnapshotCmd,

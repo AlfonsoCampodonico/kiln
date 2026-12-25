@@ -1,7 +1,7 @@
 # The agent sandbox — Design
 
 **Date:** 2026-12-25
-**Status:** Rev 1
+**Status:** Rev 1.1, implemented
 **Scope:** snapshot, restore and fork of guests started by `kiln run` (roadmap codename **sagger**), and the commands a sandbox needs to be driven from outside: a detached run, `exec`, `logs`, `stop`, `ps`.
 **Related:** `2026-09-30-kiln-design.md` (§3 threat model, §9 runtime, §9.8 one protocol), `2026-10-21-lazy-restore-design.md` (the bundle, the snapshot artifact, lazy restore), `../../format.md` (normative for the protocol and the sidecar).
 
@@ -122,9 +122,9 @@ A sandbox snapshot is a vmkit bundle (`bundle.json`, state, memory, the captured
 - the config the guest was started with;
 - the network policy the guest had, for information.
 
-**Read-only disks are not captured.** They are the image's layers, already in the store under their digests, and shared by every copy. A restore needs them there, and otherwise says which image to pull. An init layer built from `--init` is added to the store for the same reason.
+**Read-only disks are not captured.** They are the image's layers, already in the store under their digests, and shared by every copy. A restore needs them there, and otherwise says which image to pull. An init layer built from `--init` is added to the store for the same reason, but nothing tags it: after a `kiln gc` such a snapshot cannot be restored.
 
-**The artifact format does not change.** `kiln.json` is a file of the bundle directory, so `kiln snapshot push` and `pull` carry it as they carry the others. A lazy pull fetches it eagerly, since the host reads it before the VM starts.
+**The artifact format does not change.** `kiln.json` is a file of the bundle directory, so `kiln snapshot push` and `pull` carry it as they carry the others. A lazy pull fetches it eagerly, since the host reads it before the VM starts. A lazily pulled directory whose chunks are not all in the store is refused, with the hint to restore by name.
 
 **A snapshot holds secrets**: all of the guest's memory, its environment and its disk. Bundles are created 0700. `kiln snapshot create` says so when it is done, and the documentation says it before `push`.
 
@@ -139,6 +139,7 @@ A sandbox snapshot is a vmkit bundle (`bundle.json`, state, memory, the captured
 - **The bundle goes on disk**, next to the runs' scratch disks in `$KILN_HOME/scratch`, never in the run directory: that is a tmpfs, whose pages count against the VM's own memory limit.
 - **Each copy is a detached run** of its own, with its own `kiln` process, run directory and network namespace. It outlives the source.
 - **Its network policy is the source's**, passed on explicitly. Published ports are not inherited, as two VMs cannot share a host port; `-p` publishes new ones when N is 1.
+- **Names:** one copy is `NAME`, more are `NAME-1` to `NAME-N`. N is at most 64.
 - **All or nothing.** If a copy does not come up, the others are stopped and the command fails. The source runs on in either case.
 
 ---
@@ -147,7 +148,7 @@ A sandbox snapshot is a vmkit bundle (`bundle.json`, state, memory, the captured
 
 ### 6.1 Detached runs
 
-`kiln run -d` starts another `kiln` process in its own session and waits until the guest runs, then prints the run's name. A failure before that is reported as it is without `-d`, with the same exit code. The process then owns the VM, and ends with it. Its messages go to `kiln.log` and the guest's output to `output.log`, both in the run directory and both capped, as the console is.
+`kiln run -d` starts another `kiln` process in its own session and waits until the guest runs, then prints the run's name. A failure before that is reported as it is without `-d`, with the same exit code. The process then owns the VM, and ends with it. Its messages go to `kiln.log` and the guest's output to `output.log`, both in the run directory. `output.log` keeps the last 16 MiB; `kiln.log` holds only kiln's own few messages and is not capped.
 
 `--name` names a run. Names are unique among live runs of this user on this host. Every command takes a name, a run id, or a prefix of an id that only one run has.
 
@@ -169,12 +170,12 @@ Every run, detached or not, listens on `<run_dir>/kiln.sock`.
 |---|---|
 | `kiln run -d [--name NAME] IMAGE [CMD...]` | Start in the background; prints the name. |
 | `kiln ps [--json]` | Live runs: name, image, age, state. |
-| `kiln exec [-i] [-t] [-e K=V] [-w DIR] [-u USER] RUN CMD...` | Run a command in the guest; exits with its code. |
+| `kiln exec [-i] [-t] [-e K=V] [-w DIR] [-u USER] RUN CMD...` | Run a command in the guest; exits with its code, or 125 when it could not be started. |
 | `kiln logs [-f] RUN` | The main process's output. |
-| `kiln stop [--time SECS] RUN` | As SIGTERM to its `kiln run`, then wait. |
+| `kiln stop [--time SECS] RUN` | As SIGTERM to its `kiln run`, then wait. `--time` kills it after that time; by default the run's own stop timeout holds. |
 | `kiln snapshot create [--stop] RUN DIR` | Write a bundle. `--stop` ends the source instead of resuming it. |
-| `kiln restore [-d] [--name NAME] [-p ...] [--egress ...] [--allow-egress ...] SNAPSHOT` | A bundle directory, or a snapshot in the store (`kiln snapshot pull`). |
-| `kiln fork [-n N] [--name NAME] RUN` | Copies; prints their names. |
+| `kiln restore [-d] [--name NAME] [-p ...] [--egress ...] SNAPSHOT` | A bundle directory, or a snapshot in the store (`kiln snapshot pull`). |
+| `kiln fork [-n N] [--name NAME] [-p ...] RUN` | Copies; prints their names. |
 
 `kiln restore` takes its network policy from the command line and the default is `restricted`, never what the bundle says: a bundle can come from someone else. When the source's policy was different, it says so.
 

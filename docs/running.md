@@ -45,6 +45,45 @@ The host side of one `kiln run` and the control protocol between kiln and kiln-i
 - kiln's flags go before IMAGE: as with `docker run`, everything after IMAGE is the command, flags included (`kiln run img -i` runs `-i`), and a `--` right after IMAGE is optional.
 - IMAGE is a name or digest in the store. Names also match by their normalised reference (`alpine:3` finds `docker.io/library/alpine:3`).
 
+## Background runs
+
+```bash
+kiln run -d --name dev app:1        # returns once the guest runs, and prints the name
+kiln ps                             # live runs: name, image, age, state
+kiln exec dev -- make test          # exits with the command's code; -i, -t, -e, -w and -u as docker exec
+kiln logs -f dev
+kiln stop dev
+```
+
+- There is no daemon: a background run is a `kiln` process of its own that owns the VM and ends with it. A failure before the guest runs is reported as without `-d`, with the same exit code. `-d` does not go with `-i` or `-t`.
+- Every command takes a run's name, its id, or a prefix of the id that only one run has. A run without `--name` goes by its id. `exec`, `stop`, `snapshot create` and `fork` work on foreground runs too, from another terminal; `logs` does not, since those write to their own terminal.
+- A run that has ended leaves nothing behind, its output included, as with `docker run --rm`. The output kept for `kiln logs` is the last 16 MiB.
+- `kiln exec` exits with 125 when the command could not be started, whatever the reason. If the client goes away, its command gets SIGHUP.
+- `kiln stop` waits for the run's own `--stop-timeout`; `--time SECS` kills it after that time instead.
+- A run and the commands that talk to it must be the same version of kiln.
+
+## Sandboxes: snapshot, restore and fork
+
+```bash
+kiln fork dev -n 3 --name try       # try-1, try-2 and try-3 start where dev stands; dev goes on
+kiln exec try-2 -- ./experiment
+kiln snapshot create dev ./ready    # memory and disk, in a directory; --stop ends dev
+kiln restore -d --name again ./ready
+kiln snapshot push ./ready registry.example/me/ready:1   # and pull it on another host
+```
+
+A copy has the source's processes, memory and files as they were at that instant. The source stands still only while its state is written, and loses no output.
+
+- **A snapshot holds secrets**: all of the guest's memory, its environment and its disk. The directory is readable by you only. Think before you push it.
+- **What a copy gets anew:** kernel randomness, the wall clock, the hostname. **What it shares** with the source and the other copies: whatever a process already holds, such as keys, tokens, the state of its own random number generator, and what it was in the middle of. Its open network connections are dead, and new ones work at once.
+- **Network:** a restored guest has a network if its source had one, with the same addresses, in a namespace of its own. `kiln restore` uses the policy you give with `--egress`, else `restricted`, never the one the snapshot was taken under; it says so when they differ. `kiln fork` keeps the source's policy. Published ports are never inherited: give `-p` again (for one copy).
+- **What can't be snapshot:** a run with `-i`, `-t` or `--persist`, one with an `exec` in progress, one whose command has not started or is ending, and one whose `kiln-init` is too old (0.1.0 is: until a newer one is released and pinned, build it and pass `--init`, as above).
+- **What a restore needs:** the same VMM and VMM version, the same architecture and CPU model, and the image's layers in the store. A snapshot does not keep its layers from `kiln gc`: keep the image tagged, or pull it again. An init layer from `--init` has no tag and can't be pulled, so after a `kiln gc` such a snapshot can't be restored.
+- **A lazily pulled snapshot** (`kiln snapshot pull --lazy`) is restored by its name in the store, and fetches the memory it touches.
+- **Cost:** on Firecracker, copies share the memory they don't change; Cloud Hypervisor reads all of it for each. The disk is copied, at no cost on a filesystem with reflinks (XFS, btrfs). `kiln fork` makes at most 64 copies, and if one does not come up it stops the others and fails.
+
+The design is in [the spec](superpowers/specs/2026-12-25-agent-sandbox-design.md), the protocol in [format.md](format.md#session).
+
 ## Networking
 
 - `--net` gives the guest `eth0` (`172.30.0.2/30`, gateway and DNS `172.30.0.1`; and `fd76:6d6b:6974::2/64`, gateway `fd76:6d6b:6974::1`) in the VM's own network namespace, with egress through the host by `pasta`. Both are NAT'd: the guest reaches IPv6 destinations when the host has IPv6 (on a host without IPv6 the guest gets no IPv6 address), and resolvers prefer IPv4 for names that have both. DNS is on the IPv4 gateway and still answers AAAA queries. Without `--net` the guest has only loopback, and its `/etc/resolv.conf` names `127.0.0.1`, so lookups fail at once.
@@ -76,7 +115,7 @@ kiln compiles in a table of the kernels (vmkit's releases) and kiln-init binarie
 
 ## Run state on disk
 
-- Per-run state (`run.json`, the VMM's sockets and logs, `console.log`) lives in `$XDG_RUNTIME_DIR/kiln/<id>/` (or `/tmp/kiln-<uid>/<id>/`), mode 0700.
+- Per-run state (`run.json`, the VMM's sockets and logs, `console.log`, the control socket `kiln.sock`, and a background run's `output.log` and `kiln.log`) lives in `$XDG_RUNTIME_DIR/kiln/<id>/` (or `/tmp/kiln-<uid>/<id>/`), mode 0700.
 - The scratch disk is not kept there, since that directory is usually a tmpfs whose pages would hold the guest's disk in memory: it is in `$KILN_HOME/scratch/<id>/` (mode 0700, on the store's filesystem), and goes with the run; `kiln gc` leaves it alone.
 - `KILN_KEEP_RUN_DIR=1` keeps both directories, and `KILN_TIMINGS=1` prints how long booting took.
 - A later run removes the directories of a run whose kiln was killed, once neither kiln nor its VMM runs, and first kills such a run's VMM if it still runs (nothing can use it without its kiln). A scratch directory records whose it is (`scratch.json`), so it is removed even when a reboot or logout has already emptied the run directory.
