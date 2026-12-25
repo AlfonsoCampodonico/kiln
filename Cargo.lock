@@ -1462,8 +1462,10 @@ dependencies = [
  "rlimit",
  "rustix 1.1.5",
  "serde_json",
+ "signal-hook 0.4.5",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
