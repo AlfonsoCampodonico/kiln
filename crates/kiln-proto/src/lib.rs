@@ -17,6 +17,7 @@ mod exec;
 mod exit;
 mod frame;
 mod message;
+mod pod;
 pub mod sanitize;
 pub mod signal;
 mod volume;
@@ -31,7 +32,8 @@ pub use config::{
 };
 pub use error::{ProtoError, Result};
 pub use exec::{
-    EXEC_HEADER, ExecExited, ExecFailed, ExecSignal, ExecStart, ExecStarted, ExecStream, ExecWindowSize, MAX_EXECS,
+    EXEC_HEADER, ExecContainer, ExecExited, ExecFailed, ExecSignal, ExecStart, ExecStarted, ExecStream, ExecWindowSize,
+    MAX_EXECS,
 };
 pub use exit::{EXIT_CANNOT_INVOKE, EXIT_INFRA, EXIT_NOT_FOUND};
 pub use frame::{read_message, write_message};
@@ -39,17 +41,22 @@ pub use message::{
     Exited, GuestMessage, Hello, HostMessage, InitFailed, MAX_MESSAGE_BYTES, Message, STAGES, Shutdown, Signal, Stage,
     WindowSize, stage_name,
 };
+pub use pod::{
+    CAP_SYS_ADMIN, ContainerStart, ContainerUpdate, ContainerUpdated, CpuQuota, Layers, Limits, MAX_POD_PROCESSES,
+    Privileges, SHARE_HEADER, Stats, StatsRequest, Usage,
+};
 pub use volume::{
-    FileEntry, FileUpdate, MAX_VOLUME_BYTES, MAX_VOLUME_FILES, MAX_VOLUMES, Volume, VolumeFile, VolumeKind,
-    check_generation, check_relative_path, file_updates,
+    DEV_VOLUMES, FileEntry, FileUpdate, MAX_VOLUME_BYTES, MAX_VOLUME_FILES, MAX_VOLUMES, Volume, VolumeFile,
+    VolumeKind, check_generation, check_relative_path, file_updates,
 };
 
 /// The highest protocol version this crate implements: what a guest announces in
 /// [`Hello`], and the highest a host accepts (spec §9.8). Version 2 adds
 /// `Config.services`, `Config.readyTimeoutMs` and `Exited.service`; version 3
 /// adds build mode (`Config.mode`, `Config.disks`, `RunStep`, `Finish`,
-/// `StepExited`, `StepSealed`).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// `StepExited`, `StepSealed`); version 4 adds pod mode (`Mode::Pod`, the
+/// container and stats messages, shares, and what they add to volumes and execs).
+pub const PROTOCOL_VERSION: u32 = 4;
 /// The host's vsock CID; the guest connects to it.
 pub const HOST_CID: u32 = 2;
 /// The guest's vsock CID (spec §9.1).
@@ -71,4 +78,7 @@ pub mod port {
     pub const TTY: u32 = 1028;
     /// Exec stdio: one connection per stream, each opened by a [`crate::ExecStream`] header.
     pub const EXEC: u32 = 1029;
+    /// Pod mode: host files over FUSE, one connection per share, opened by its id
+    /// ([`crate::SHARE_HEADER`]).
+    pub const SHARE: u32 = 1030;
 }

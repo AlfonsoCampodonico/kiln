@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::Process;
 use crate::error::{ProtoError, Result};
 use crate::message::{MAX_MESSAGE_BYTES, WindowSize};
+use crate::pod::Privileges;
 
 /// The most execs a VM runs at once.
 pub const MAX_EXECS: usize = 32;
@@ -25,6 +26,17 @@ pub struct ExecStart {
     /// Relay stdin (or the terminal's input); without it stdin is at EOF.
     #[serde(default)]
     pub stdin: bool,
+    /// Pod mode: the container it joins, and what it may do there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<ExecContainer>,
+}
+
+/// Where an exec runs in pod mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecContainer {
+    pub id: u32,
+    pub privileges: Privileges,
 }
 
 /// Forward signal `sig` to exec `id`.
@@ -58,6 +70,9 @@ pub struct ExecExited {
     pub id: u32,
     pub signaled: bool,
     pub code: i32,
+    /// Pod mode, for a container: the kernel's OOM killer killed in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom: bool,
 }
 
 impl ExecExited {
@@ -150,6 +165,10 @@ pub(crate) fn check_code(name: &'static str, signaled: bool, code: i32) -> Resul
 impl ExecStart {
     pub fn validate(&self) -> Result<()> {
         check_id("ExecStart", self.id)?;
+        if let Some(c) = &self.container {
+            check_id("ExecStart", c.id)?;
+            c.privileges.validate("ExecStart")?;
+        }
         self.process.validate("ExecStart")
     }
 }
@@ -186,6 +205,7 @@ mod tests {
             },
             tty: Some(WindowSize { rows: 24, cols: 80 }),
             stdin: true,
+            container: None,
         };
         let host = [
             HostMessage::ExecStart(start.clone()),
@@ -205,6 +225,7 @@ mod tests {
                 id: 7,
                 signaled: true,
                 code: 9,
+                oom: false,
             }),
             GuestMessage::ExecFailed(ExecFailed::new(7, Some(2), "exec nope: not found")),
         ];
@@ -236,7 +257,8 @@ mod tests {
             ExecExited {
                 id: 1,
                 signaled: true,
-                code: 9
+                code: 9,
+                oom: false,
             }
             .exit_code(),
             137
