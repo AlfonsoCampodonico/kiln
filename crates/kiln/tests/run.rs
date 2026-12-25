@@ -1468,3 +1468,424 @@ fn services_from_the_image_label() {
         text(&o.stderr)
     );
 }
+
+/// Background runs a test started, killed when it ends, however it ends.
+struct Background<'a> {
+    f: &'a Fixture,
+    vmm: &'static str,
+    /// Unique to this test: the start of all its runs' names.
+    prefix: String,
+}
+
+impl Drop for Background<'_> {
+    fn drop(&mut self) {
+        for name in self.live() {
+            if std::thread::panicking() {
+                let log = self.kiln(&["logs", &name]);
+                let lines: Vec<String> = text(&log.stdout).lines().map(String::from).collect();
+                eprintln!("{name}'s last output: {:?}", &lines[lines.len().saturating_sub(5)..]);
+            }
+            let _ = self.kiln(&["stop", "--time", "0", &name]);
+        }
+    }
+}
+
+impl<'a> Background<'a> {
+    fn new(f: &'a Fixture, vmm: &'static str, test: &str) -> Self {
+        Self {
+            f,
+            vmm,
+            prefix: format!("{test}-{vmm}-{}", std::process::id()),
+        }
+    }
+
+    fn name(&self, what: &str) -> String {
+        format!("{}-{what}", self.prefix)
+    }
+
+    fn kiln(&self, args: &[&str]) -> Output {
+        self.f.kiln().args(args).finish()
+    }
+
+    /// Its stdout; it must succeed.
+    fn ok(&self, args: &[&str]) -> String {
+        let o = self.kiln(args);
+        assert_eq!(code(&o), 0, "kiln {args:?}: {}", text(&o.stderr));
+        text(&o.stdout)
+    }
+
+    /// `kiln run -d` of `script`, as `what`; its name.
+    fn start(&self, what: &str, args: &[&str], script: &str) -> String {
+        let name = self.name(what);
+        let mut c = self.f.kiln();
+        c.args([
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "--boot-timeout",
+            "170",
+            "--vmm",
+            self.vmm,
+            "--kernel",
+        ])
+        .arg(&self.f.env.kernel)
+        .args(["--allow-custom-kernel", "--allow-custom-init", "--init"])
+        .arg(&self.f.env.init)
+        .args(args)
+        .args(["busybox", "--", "sh", "-c", script]);
+        let o = c.finish();
+        assert_eq!(
+            (code(&o), text(&o.stdout)),
+            (0, format!("{name}\n")),
+            "{}",
+            text(&o.stderr)
+        );
+        name
+    }
+
+    /// What `sh -c script` prints in run `name`'s guest.
+    fn sh(&self, name: &str, script: &str) -> String {
+        self.ok(&["exec", name, "sh", "-c", script])
+    }
+
+    /// The names of this test's live runs.
+    fn live(&self) -> Vec<String> {
+        let ps: serde_json::Value = serde_json::from_str(&self.ok(&["ps", "--json"])).unwrap();
+        let names = ps.as_array().unwrap().iter().filter_map(|r| r["name"].as_str());
+        let mut names: Vec<String> = names
+            .filter(|n| n.starts_with(&self.prefix))
+            .map(String::from)
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The numbers [`COUNT`] printed so far, which must follow each other; at least `n`.
+    fn counted(&self, name: &str, n: usize) -> Vec<u64> {
+        let until = Instant::now() + BOOT;
+        loop {
+            let log = self.ok(&["logs", name]);
+            // The last line may be half written.
+            let whole = log.rfind('\n').map_or("", |i| &log[..i]);
+            let seen: Vec<u64> = whole
+                .lines()
+                .map(|l| l.parse().unwrap_or_else(|_| panic!("{log}")))
+                .collect();
+            assert!(seen.windows(2).all(|w| w[1] == w[0] + 1), "{name}: a gap in {seen:?}");
+            if seen.len() >= n {
+                return seen;
+            }
+            assert!(Instant::now() < until, "{name} printed only {seen:?}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+const COUNT: &str = "i=0; while :; do echo $i; i=$((i+1)); sleep 0.05; done";
+
+/// Both VMMs, whatever KILN_TEST_VMM says: snapshots depend on them most.
+macro_rules! on_both_vmms {
+    ($($test:ident),* $(,)?) => {
+        mod sandbox_firecracker {
+            $(#[test] fn $test() { super::$test("firecracker"); })*
+        }
+        mod sandbox_cloud_hypervisor {
+            $(#[test] fn $test() { super::$test("cloud-hypervisor"); })*
+        }
+    };
+}
+
+on_both_vmms!(
+    background_runs_are_driven_by_name,
+    a_snapshot_is_restored_as_another_run,
+    a_fork_is_two_runs_of_their_own,
+    a_restored_run_has_a_network,
+);
+
+/// Agent sandbox design §6: `run -d`, `ps`, `exec`, `logs -f` and `stop`.
+fn background_runs_are_driven_by_name(vmm: &'static str) {
+    let Some(f) = fixture() else { return };
+    let b = Background::new(&f, vmm, "bg");
+    let name = b.start(
+        "a",
+        &["-e", "MAIN=1"],
+        "trap 'echo bye; exit 3' TERM; echo hi; while :; do sleep 0.1; done",
+    );
+    assert_eq!(b.live(), std::slice::from_ref(&name));
+    assert!(b.ok(&["ps"]).contains(&name));
+
+    let o = b.kiln(&[
+        "exec",
+        "-e",
+        "MORE=2",
+        "-w",
+        "/tmp",
+        &name,
+        "sh",
+        "-c",
+        "echo $MAIN$MORE; pwd; echo err >&2; exit 7",
+    ]);
+    assert_eq!(
+        (code(&o), text(&o.stdout), text(&o.stderr)),
+        (7, "12\n/tmp\n".into(), "err\n".into())
+    );
+    let mut cat = f
+        .kiln()
+        .args(["exec", "-i", &name, "cat"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .start();
+    cat.stdin.take().unwrap().write_all(b"typed").unwrap();
+    let o = cat.output(DEADLINE);
+    assert_eq!((code(&o), text(&o.stdout)), (0, "typed".into()));
+    let o = b.kiln(&["exec", &name, "/missing"]);
+    assert_eq!(code(&o), 125, "{}", text(&o.stderr));
+
+    // The name is taken while the run lives.
+    let o = f.output(&["-d", "--name", &name, "busybox", "--", "true"]);
+    assert_eq!(code(&o), 125);
+    assert!(text(&o.stderr).contains("is taken by run"), "{}", text(&o.stderr));
+    // One that fails to start says so here, with its exit code.
+    let o = f.output(&["-d", "busybox", "--", "/missing"]);
+    assert_eq!((code(&o), text(&o.stdout)), (127, String::new()), "{}", text(&o.stderr));
+
+    let mut logs = f.kiln().args(["logs", "-f", &name]).stdout(Stdio::piped()).start();
+    let out = Captured::spawn(logs.stdout.take().unwrap());
+    out.wait_for("hi\n", BOOT);
+    b.ok(&["stop", &name]);
+    assert!(logs.wait_status(DEADLINE).success());
+    assert_eq!(text(&out.finish()), "hi\nbye\n");
+    assert!(b.live().is_empty());
+}
+
+/// §3 to §5: the source goes on without a gap, and so does the restored run, from where the
+/// snapshot was taken, with its disk and memory but an identity of its own.
+fn a_snapshot_is_restored_as_another_run(vmm: &'static str) {
+    let Some(f) = fixture() else { return };
+    let b = Background::new(&f, vmm, "snap");
+    let source = b.start("source", &[], COUNT);
+    b.sh(&source, "echo saved > /tmp/saved");
+    b.counted(&source, 5);
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("snap");
+    let d = dir.to_str().unwrap();
+
+    // An exec cannot be carried over.
+    let sleep = f.kiln().args(["exec", &source, "sleep", "100"]).start();
+    let until = Instant::now() + BOOT;
+    while !b
+        .sh(
+            &source,
+            "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline; echo; done",
+        )
+        .contains("sleep 100")
+    {
+        assert!(Instant::now() < until);
+    }
+    let o = b.kiln(&["snapshot", "create", &source, d]);
+    assert!(
+        code(&o) != 0 && text(&o.stderr).contains("exec is running"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(!dir.exists());
+    // Its client's end hangs it up.
+    drop(sleep);
+    let until = Instant::now() + BOOT;
+    let o = loop {
+        let o = b.kiln(&["snapshot", "create", &source, d]);
+        if code(&o) == 0 || Instant::now() > until {
+            break o;
+        }
+    };
+    assert_eq!(
+        (code(&o), text(&o.stdout)),
+        (0, format!("{d}\n")),
+        "{}",
+        text(&o.stderr)
+    );
+    assert!(text(&o.stderr).contains("secrets included"), "{}", text(&o.stderr));
+
+    let at = b.counted(&source, 1).len();
+    let after = b.counted(&source, at + 20);
+    assert_eq!(after[0], 0, "the source's output is whole");
+    // A second one, which ends the source.
+    b.ok(&[
+        "snapshot",
+        "create",
+        "--stop",
+        &source,
+        work.path().join("last").to_str().unwrap(),
+    ]);
+    assert!(b.live().is_empty());
+
+    std::thread::sleep(Duration::from_secs(3));
+    let copy = b.name("copy");
+    assert_eq!(
+        b.ok(&["restore", "-d", "--boot-timeout", "170", "--name", &copy, d]),
+        format!("{copy}\n")
+    );
+    let seen = b.counted(&copy, 20);
+    assert!(
+        seen[0] > 0 && seen[0] <= after[after.len() - 1],
+        "it starts at {}",
+        seen[0]
+    );
+    assert_eq!(b.sh(&copy, "cat /tmp/saved"), "saved\n");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let guest: u64 = b.sh(&copy, "busybox date +%s").trim().parse().unwrap();
+    assert!(
+        guest.abs_diff(now) < 3,
+        "the guest's clock says {guest}, the host's {now}"
+    );
+
+    // In the foreground, on another copy of the same bundle; and a snapshot of a restored run.
+    let again = work.path().join("again");
+    b.ok(&["snapshot", "create", &copy, again.to_str().unwrap()]);
+    let mut fg = f
+        .kiln()
+        .args(["restore", "--boot-timeout", "170", "--name", &b.name("fg")])
+        .arg(&again)
+        .stdout(Stdio::piped())
+        .start();
+    let out = Captured::spawn(fg.stdout.take().unwrap());
+    let until = Instant::now() + BOOT;
+    while out.text().lines().count() < 5 {
+        assert!(Instant::now() < until, "{}", out.text());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let hostnames = [&copy, &b.name("fg")].map(|n| b.sh(n, "hostname"));
+    assert_ne!(hostnames[0], hostnames[1]);
+    b.ok(&["stop", &b.name("fg")]);
+    assert_eq!(fg.wait_status(DEADLINE).code(), Some(143));
+}
+
+/// §5: two copies, apart from each other and from the source.
+fn a_fork_is_two_runs_of_their_own(vmm: &'static str) {
+    let Some(f) = fixture() else { return };
+    let b = Background::new(&f, vmm, "fork");
+    let source = b.start("source", &[], COUNT);
+    b.counted(&source, 5);
+    let base = b.name("copy");
+    let copies = [format!("{base}-1"), format!("{base}-2")];
+    let printed = b.ok(&["fork", "-n", "2", "--name", &base, &source]);
+    assert_eq!(printed, format!("{}\n{}\n", copies[0], copies[1]));
+    assert_eq!(b.live().len(), 3);
+    let runs = [&source, &copies[0], &copies[1]];
+    for (i, n) in runs.iter().enumerate() {
+        let seen = b.counted(n, 20);
+        assert_eq!(seen[0] == 0, i == 0, "{n} starts at {}", seen[0]);
+        b.sh(n, &format!("echo {i} > /tmp/who"));
+    }
+    for ask in [
+        "cat /tmp/who",
+        "hostname",
+        "dd if=/dev/urandom bs=16 count=1 2>/dev/null | busybox od -x",
+    ] {
+        let mut answers = runs.map(|n| b.sh(n, ask)).to_vec();
+        answers.sort();
+        answers.dedup();
+        assert_eq!(answers.len(), 3, "{ask}: {answers:?}");
+    }
+    // The bundle is gone, and nothing needed it.
+    let scratch = std::fs::read_dir(f.store.join("scratch")).unwrap();
+    let left: Vec<_> = scratch.flatten().map(|e| e.file_name()).collect();
+    assert!(
+        !left.iter().any(|n| n.to_string_lossy().starts_with("fork-")),
+        "{left:?}"
+    );
+    // All or nothing: the second name is taken.
+    let o = b.kiln(&["fork", "-n", "3", "--name", &base, &source]);
+    assert!(
+        code(&o) != 0 && text(&o.stderr).contains("taken"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(b.live().len(), 3);
+}
+
+/// The restored guest is reached through a tap it has never seen, on the port this restore
+/// publishes, and its policy is this restore's.
+fn a_restored_run_has_a_network(vmm: &'static str) {
+    let Some(f) = fixture() else { return };
+    if !net_enabled() {
+        return;
+    }
+    let b = Background::new(&f, vmm, "net");
+    let lo = std::net::Ipv4Addr::LOCALHOST;
+    let (first, second, third) = (free_port(), free_port(), free_port());
+    let source = b.start(
+        "source",
+        &["--net", "--egress", "deny-all", "-p", &format!("{first}:8080")],
+        "while :; do echo hello | nc -l -p 8080; done",
+    );
+    assert_eq!(read_from((lo, first)), "hello\n");
+    let copy = b.name("fork");
+    b.ok(&["fork", "--name", &copy, "-p", &format!("{second}:8080"), &source]);
+    assert_eq!(read_from((lo, second)), "hello\n");
+    assert_eq!(read_from((lo, first)), "hello\n", "the source's own network goes on");
+
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("snap");
+    let d = dir.to_str().unwrap();
+    b.ok(&["snapshot", "create", "--stop", &source, d]);
+    let restored = b.name("restored");
+    let o = b.kiln(&[
+        "restore",
+        "-d",
+        "--boot-timeout",
+        "170",
+        "--name",
+        &restored,
+        "-p",
+        &format!("{third}:8080"),
+        d,
+    ]);
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(
+        text(&o.stderr).contains("taken with --egress deny-all; this restore uses restricted"),
+        "{}",
+        text(&o.stderr)
+    );
+    assert_eq!(read_from((lo, third)), "hello\n");
+}
+
+/// §4: a snapshot pushed from one store is restored from another, by name, with its memory
+/// fetched from the registry as the guest needs it.
+#[test]
+fn a_pushed_snapshot_is_restored_lazily_from_another_store() {
+    let Some(f) = fixture() else { return };
+    let b = Background::new(&f, "firecracker", "lazy");
+    let source = b.start("source", &[], COUNT);
+    b.counted(&source, 5);
+    let work = tempfile::tempdir().unwrap();
+    let dir = work.path().join("snap");
+    b.ok(&["snapshot", "create", "--stop", &source, dir.to_str().unwrap()]);
+    // The other store has the image's layers and the init layer, and none of the snapshot.
+    let other = work.path().join("other");
+    let copied = Command::new("cp").arg("-r").arg(&f.store).arg(&other).status().unwrap();
+    assert!(copied.success());
+    let reg = kiln_registry::testregistry::TestRegistry::start(Default::default());
+    let name = format!("{}/team/vm:1", reg.host());
+    b.ok(&["snapshot", "push", dir.to_str().unwrap(), &name]);
+
+    let there = |args: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_kiln"));
+        let o = c.arg("--store").arg(&other).args(args).finish();
+        assert_eq!(code(&o), 0, "kiln {args:?}: {}", text(&o.stderr));
+        text(&o.stdout)
+    };
+    let lazy = work.path().join("lazy");
+    there(&["snapshot", "pull", "--lazy", &name, lazy.to_str().unwrap()]);
+    assert!(lazy.join("kiln.json").exists());
+    let before = reg.blob_requests("GET");
+    let copy = b.name("copy");
+    there(&["restore", "-d", "--boot-timeout", "170", "--name", &copy, &name]);
+    let seen = b.counted(&copy, 20);
+    assert!(seen[0] > 0);
+    assert!(reg.blob_requests("GET") > before, "nothing came from the registry");
+}
