@@ -4,7 +4,7 @@
 use crate::error::{Error, Result};
 
 /// A user as the worker becomes it.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Account {
     pub name: String,
     pub uid: u32,

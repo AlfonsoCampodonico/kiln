@@ -156,9 +156,9 @@ pub fn check_devices(layers: usize, net: bool, available: u32, vmm: &str) -> Res
     check_devices_with(layers, false, net, available, vmm)
 }
 
-/// [`check_devices`], with `pod_disk` counting kiln-shim's pod disk (its `emptyDir`s).
-pub fn check_devices_with(layers: usize, pod_disk: bool, net: bool, available: u32, vmm: &str) -> Result<()> {
-    let fixed = 3 + u32::from(net) + u32::from(pod_disk);
+/// [`check_devices`], with `memory` counting the device of a VM whose memory can grow.
+pub fn check_devices_with(layers: usize, memory: bool, net: bool, available: u32, vmm: &str) -> Result<()> {
+    let fixed = 3 + u32::from(net) + u32::from(memory);
     let needed = u32::try_from(layers).ok().and_then(|n| n.checked_add(fixed));
     if needed.is_none_or(|n| n > available) {
         let needed = needed.map_or_else(|| format!("more than {}", u32::MAX), |n| n.to_string());
@@ -166,7 +166,7 @@ pub fn check_devices_with(layers: usize, pod_disk: bool, net: bool, available: u
             "the image has {layers} layers, which with the init and scratch disks{}, vsock{} need \
              {needed} virtio devices; {vmm} has room for {available}. Convert the image again with \
              --max-layers {} or fewer",
-            if pod_disk { ", the pod disk" } else { "" },
+            if memory { ", pluggable memory" } else { "" },
             if net { " and the network" } else { "" },
             available.saturating_sub(fixed)
         )));
@@ -350,7 +350,10 @@ mod tests {
         let err = check_devices_with(26, true, true, 30, "cloud-hypervisor")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("the pod disk") && err.contains("--max-layers 25"), "{err}");
+        assert!(
+            err.contains("pluggable memory") && err.contains("--max-layers 25"),
+            "{err}"
+        );
         assert!(check_devices(129, false, 300, "x").is_err());
         // Counts that do not fit a u32 are refused, never wrapped into the budget.
         if let Ok(huge) = usize::try_from(u64::from(u32::MAX) - 1) {

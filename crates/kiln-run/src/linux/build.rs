@@ -201,6 +201,7 @@ impl BuildVm {
             disks,
             vcpus: spec.cpus,
             memory_mib: spec.memory_mib,
+            hotplug_memory_mib: 0,
             vsock: Some(VsockSpec {
                 guest_cid: kiln_proto::GUEST_CID,
             }),

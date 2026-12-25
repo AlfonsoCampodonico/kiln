@@ -4,40 +4,32 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 
+use kiln_proto::{ContainerStart, ContainerUpdate, ExecStart, Usage, VolumeFile};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// The longest message line.
 pub const MAX_LINE: usize = 64 << 10;
-/// The longest plan line: the guest's `Config` (one 64 KiB frame), the paths around it,
-/// and the volumes' files (at most 32 MiB, base64). The shim's `files` lines to a worker
-/// may be as long; the worker trusts its shim. Lines from a worker stay at [`MAX_LINE`].
-pub const MAX_PLAN: usize = 48 << 20;
+/// The longest line to a worker: a container's volumes' files (at most 32 MiB, base64)
+/// and what starts it. The worker trusts its shim. Lines from a worker stay at [`MAX_LINE`].
+pub const MAX_TO_WORKER: usize = 48 << 20;
 /// The worker's end of the channel.
 pub const WORKER_FD: i32 = 3;
 
-/// From the shim to a worker.
+/// From the shim to a worker, whose VM boots as soon as it is ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum ToWorker {
-    /// Boot the VM (task `Start`).
-    Start {},
-    /// Forward a signal (1-31, not SIGKILL) to the guest's main process.
-    Signal(i32),
     /// Kill the VM.
     Kill {},
-    Resize {
-        rows: u16,
-        cols: u16,
+    /// Start a container; its FIFOs came just before, on the fd channel. `files` are its
+    /// files volumes' first generations, by the guest's volume id.
+    Container {
+        start: Box<ContainerStart>,
+        files: Vec<(u32, Vec<VolumeFile>)>,
     },
-    /// Stop relaying stdin: the guest sees EOF.
-    CloseStdin {},
-    /// Start exec `id`; its FIFOs came just before, on the fd channel.
-    Exec {
-        id: u32,
-        process: kiln_proto::Process,
-        tty: bool,
-    },
+    /// Start an exec; its FIFOs came just before, too. Containers and execs share their ids.
+    Exec(Box<ExecStart>),
     ExecSignal {
         id: u32,
         signal: i32,
@@ -47,13 +39,28 @@ pub enum ToWorker {
         rows: u16,
         cols: u16,
     },
+    /// Stop relaying stdin: the guest sees EOF.
     ExecCloseStdin {
         id: u32,
     },
     /// A files volume's new generation (kubelet updated it).
     Files {
         volume: u32,
-        files: Vec<kiln_proto::VolumeFile>,
+        files: Vec<VolumeFile>,
+    },
+    /// Change a container's limits. This and what follows are answered by `Reply`.
+    Update {
+        req: u64,
+        update: ContainerUpdate,
+    },
+    Stats {
+        req: u64,
+        id: u32,
+    },
+    /// Have this much of the VM's pluggable memory plugged in.
+    Plug {
+        req: u64,
+        mib: u32,
     },
 }
 
@@ -61,33 +68,43 @@ pub enum ToWorker {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum FromWorker {
-    /// Preparation is done (task `Create` returns).
+    /// Preparation is done, and the VM boots.
     Ready {},
-    /// The VM is booting (task `Start` returns).
-    Started {
-        #[serde(rename = "vmmPid")]
-        vmm_pid: u32,
-    },
-    /// The session ended with this exit code (kiln §9.5).
-    Exited {
-        code: i32,
-    },
-    /// Preparation or boot failed; `Create` or `Start` returns the message.
+    /// The VMM runs. The listener for the guest's shares came just before, on the fd channel.
+    Started {},
+    /// Preparation or boot failed.
     Failed {
+        message: String,
+    },
+    /// Something for the shim's log.
+    Warning {
         message: String,
     },
     ExecStarted {
         id: u32,
     },
-    /// The exec could not start (`Start` of the exec returns the message).
+    /// The container or exec could not start (its `Start` returns the message).
     ExecFailed {
         id: u32,
         message: String,
     },
-    /// The exec's exit code (`128 + signal`; 137 when its VM ended first).
+    /// Its exit code (`128 + signal`; 137 when its VM ended first).
     ExecExited {
         id: u32,
         code: i32,
+        /// A container that the kernel's OOM killer killed in.
+        oom: bool,
+    },
+    Reply {
+        req: u64,
+        error: Option<String>,
+        /// The answer to `Stats` (none: the container is not running).
+        usage: Option<Box<Usage>>,
+    },
+    /// The VM ended. Unless the host killed it, `why` says what is known, for the logs of
+    /// the containers that ran.
+    Ended {
+        why: Vec<String>,
     },
 }
 
@@ -142,23 +159,17 @@ mod tests {
     #[test]
     fn wire_round_trip_and_cap() {
         let to = [
-            (ToWorker::Start {}, r#"{"start":{}}"#),
-            (ToWorker::Signal(15), r#"{"signal":15}"#),
             (ToWorker::Kill {}, r#"{"kill":{}}"#),
-            (
-                ToWorker::Resize { rows: 40, cols: 120 },
-                r#"{"resize":{"rows":40,"cols":120}}"#,
-            ),
-            (ToWorker::CloseStdin {}, r#"{"closeStdin":{}}"#),
             (
                 ToWorker::ExecSignal { id: 2, signal: 15 },
                 r#"{"execSignal":{"id":2,"signal":15}}"#,
             ),
             (ToWorker::ExecCloseStdin { id: 2 }, r#"{"execCloseStdin":{"id":2}}"#),
+            (ToWorker::Plug { req: 1, mib: 128 }, r#"{"plug":{"req":1,"mib":128}}"#),
             (
                 ToWorker::Files {
                     volume: 1,
-                    files: vec![kiln_proto::VolumeFile {
+                    files: vec![VolumeFile {
                         path: "a".into(),
                         mode: 0o644,
                         uid: 0,
@@ -171,15 +182,29 @@ mod tests {
         ];
         let from = [
             (FromWorker::Ready {}, r#"{"ready":{}}"#),
-            (FromWorker::Started { vmm_pid: 42 }, r#"{"started":{"vmmPid":42}}"#),
-            (FromWorker::Exited { code: 3 }, r#"{"exited":{"code":3}}"#),
             (
                 FromWorker::Failed { message: "no".into() },
                 r#"{"failed":{"message":"no"}}"#,
             ),
             (
-                FromWorker::ExecExited { id: 3, code: 137 },
-                r#"{"execExited":{"id":3,"code":137}}"#,
+                FromWorker::ExecExited {
+                    id: 3,
+                    code: 137,
+                    oom: true,
+                },
+                r#"{"execExited":{"id":3,"code":137,"oom":true}}"#,
+            ),
+            (
+                FromWorker::Reply {
+                    req: 1,
+                    error: None,
+                    usage: None,
+                },
+                r#"{"reply":{"req":1,"error":null,"usage":null}}"#,
+            ),
+            (
+                FromWorker::Ended { why: vec!["x".into()] },
+                r#"{"ended":{"why":["x"]}}"#,
             ),
         ];
         let mut stream = Vec::new();
@@ -199,7 +224,7 @@ mod tests {
         assert!(Lines::new(long.as_bytes()).read::<FromWorker>().is_err());
         assert!(
             Lines::new(long.as_bytes())
-                .read_within::<FromWorker>(MAX_PLAN)
+                .read_within::<FromWorker>(MAX_TO_WORKER)
                 .unwrap()
                 .is_some()
         );

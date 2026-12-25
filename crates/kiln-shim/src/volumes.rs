@@ -2,7 +2,9 @@
 //! shim reads them as root, since kubelet often makes their files `0400` root, so it
 //! reads only what kubelet wrote: a files volume's directory under the pod's
 //! `volumes/kubernetes.io~<plugin>/`, walked without following a link, taking regular
-//! files and directories only, within the generation limits (threat V-1, V-2).
+//! files and directories only, within the generation limits (threat V-1, V-2). Volumes of
+//! other plugins are not read here: they are served to the guest while the container runs
+//! (`kiln-share`), and this module only decides that the host path is the pod's.
 
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
@@ -13,7 +15,7 @@ use kiln_proto::{
 };
 
 use crate::error::{Error, Result};
-use crate::mounts::{FILES_PLUGINS, Source};
+use crate::mounts::{Delivery, FILES_PLUGINS, Source};
 
 /// kubelet's link to a files volume's current generation.
 pub const DATA: &str = "..data";
@@ -26,8 +28,25 @@ pub struct Resolved {
     pub volumes: Vec<Volume>,
     /// The files volumes' content, by index in `volumes`.
     pub files: Vec<FilesVolume>,
-    /// Some volume is an `emptyDir` on the pod disk.
-    pub pod_disk: bool,
+    /// What to serve for the `Share` volumes, by index in `volumes`.
+    pub shares: Vec<SharedPath>,
+}
+
+/// A host path served to the guest; its volume's `share` is a placeholder until then.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SharedPath {
+    pub index: u32,
+    pub path: PathBuf,
+    /// One regular file, and not a directory.
+    pub file: bool,
+    pub read_only: bool,
+}
+
+/// What of the host decides how a volume is delivered.
+pub struct Host<'a> {
+    pub tmpfs: TmpfsSize<'a>,
+    /// `/proc/self/mountinfo`.
+    pub mounts: &'a str,
 }
 
 /// One files volume's content, and where to look for its updates.
@@ -49,12 +68,41 @@ fn refused(what: impl std::fmt::Display) -> Error {
     Error::invalid(format!("kiln cannot deliver {what}"))
 }
 
+/// The placeholder for a share's id.
+const UNSHARED: u32 = 1;
+
 /// Resolves a container's volumes, reading the files volumes' content.
-pub fn resolve(volumes: &[(String, Source)], tmpfs: TmpfsSize<'_>) -> Result<Resolved> {
+pub fn resolve(volumes: &[Delivery], host: &Host<'_>) -> Result<Resolved> {
     let mut out = Resolved::default();
     let mut total = 0u64;
-    for (dest, source) in volumes {
+    for Delivery {
+        path: dest,
+        source,
+        read_only,
+    } in volumes
+    {
         let index = out.volumes.len() as u32;
+        let mut share = |path: &Path, read_only: bool| -> Result<VolumeKind> {
+            let t = std::fs::symlink_metadata(path)
+                .map_err(|e| refused(format!("{dest}: {}: {e}", path.display())))?
+                .file_type();
+            if !t.is_dir() && !t.is_file() {
+                return Err(refused(format!(
+                    "{dest}: {} is neither a directory nor a regular file",
+                    path.display()
+                )));
+            }
+            out.shares.push(SharedPath {
+                index,
+                path: path.to_path_buf(),
+                file: t.is_file(),
+                read_only,
+            });
+            Ok(VolumeKind::Share {
+                share: UNSHARED,
+                file: t.is_file(),
+            })
+        };
         let kind = match source {
             Source::Files(dir) => {
                 let (generation, files) = read_files(dir)?;
@@ -67,29 +115,43 @@ pub fn resolve(volumes: &[(String, Source)], tmpfs: TmpfsSize<'_>) -> Result<Res
                 });
                 VolumeKind::Files { file: false }
             }
-            Source::SubPath { pod, volume, source } => {
-                let file = read_subpath(pod, volume, source, dest)?;
-                total += file.data.len() as u64;
-                out.files.push(FilesVolume {
-                    index,
-                    dir: None,
-                    generation: String::new(),
-                    files: vec![file],
-                });
-                VolumeKind::Files { file: true }
-            }
-            Source::EmptyDir { name, dir } => match tmpfs(dir) {
-                Some(size) => VolumeKind::Tmpfs { size_bytes: Some(size) },
-                None => {
-                    out.pod_disk = true;
-                    VolumeKind::EmptyDir { name: name.clone() }
+            Source::SubPath { pod, volume, source } => match subpath(pod, volume, source, dest, host)? {
+                SubPath::File(file) => {
+                    total += file.data.len() as u64;
+                    out.files.push(FilesVolume {
+                        index,
+                        dir: None,
+                        generation: String::new(),
+                        files: vec![file],
+                    });
+                    VolumeKind::Files { file: true }
                 }
+                SubPath::EmptyDir(sub) => VolumeKind::EmptyDir {
+                    name: volume.clone(),
+                    sub_path: Some(sub),
+                },
+                SubPath::Shared { read_only: always } => share(source, *read_only || always)?,
             },
-            Source::Tmpfs { size } => VolumeKind::Tmpfs { size_bytes: *size },
+            Source::EmptyDir { name, dir } => match (host.tmpfs)(dir) {
+                Some(size) => VolumeKind::Tmpfs {
+                    size_bytes: Some(size),
+                    name: Some(name.clone()),
+                },
+                None => VolumeKind::EmptyDir {
+                    name: name.clone(),
+                    sub_path: None,
+                },
+            },
+            Source::Tmpfs { size } => VolumeKind::Tmpfs {
+                size_bytes: *size,
+                name: None,
+            },
+            Source::Share(path) => share(path, *read_only)?,
         };
         let v = Volume {
             path: dest.clone(),
             kind,
+            read_only: *read_only,
         };
         v.validate()
             .map_err(|e| refused(format!("the volume at {dest}: {e}")))?;
@@ -211,32 +273,102 @@ fn read_file(path: &Path, name: String, max: u64) -> Result<VolumeFile> {
     })
 }
 
-/// A `subPath` mount: read only when its volume is a files volume of the same pod, and
-/// only a regular file. A directory, or a subPath of any other volume, is refused.
-fn read_subpath(pod: &Path, volume: &str, source: &Path, dest: &str) -> Result<VolumeFile> {
-    let files_volume = FILES_PLUGINS.iter().any(|p| {
-        std::fs::symlink_metadata(pod.join("volumes").join(format!("kubernetes.io~{p}")).join(volume))
+enum SubPath {
+    File(VolumeFile),
+    /// A directory of an `emptyDir`, which lives in the guest: its path there.
+    EmptyDir(String),
+    Shared {
+        read_only: bool,
+    },
+}
+
+/// One line of `mountinfo`.
+struct Mounted {
+    device: String,
+    /// The part of the filesystem that is mounted.
+    root: PathBuf,
+    at: PathBuf,
+}
+
+fn mounted(mountinfo: &str) -> impl DoubleEndedIterator<Item = Mounted> {
+    // Spaces and the like are octal escapes.
+    let path = |s: &str| -> PathBuf {
+        use std::os::unix::ffi::OsStringExt;
+        let (mut out, mut b) = (Vec::new(), s.as_bytes());
+        while let Some((&c, rest)) = b.split_first() {
+            let code = (c == b'\\')
+                .then(|| rest.get(..3).and_then(|d| std::str::from_utf8(d).ok()))
+                .flatten()
+                .and_then(|d| u8::from_str_radix(d, 8).ok());
+            match code {
+                Some(n) => (out, b) = ([out, vec![n]].concat(), &rest[3..]),
+                None => {
+                    out.push(c);
+                    b = rest;
+                }
+            }
+        }
+        std::ffi::OsString::from_vec(out).into()
+    };
+    mountinfo.lines().filter_map(move |l| {
+        let mut f = l.split(' ').skip(2);
+        Some(Mounted {
+            device: f.next()?.into(),
+            root: path(f.next()?),
+            at: path(f.next()?),
+        })
+    })
+}
+
+/// How a `subPath` mount is delivered. kubelet binds the part of the volume at `source`,
+/// so the mount table says what it is a part of: a volume of the pod's, or something the
+/// pod may not have (a hostPath's subPath looks the same otherwise).
+fn subpath(pod: &Path, volume: &str, source: &Path, dest: &str, host: &Host<'_>) -> Result<SubPath> {
+    let volumes = pod.join("volumes");
+    let has = |plugin: &str| {
+        std::fs::symlink_metadata(volumes.join(format!("kubernetes.io~{plugin}")).join(volume))
             .is_ok_and(|m| m.is_dir())
-    });
-    if !files_volume {
+    };
+    if FILES_PLUGINS.iter().any(|p| has(p)) {
+        let name = Path::new(dest)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| check_relative_path("volume", n).is_ok())
+            .unwrap_or("file")
+            .to_string();
+        return match std::fs::symlink_metadata(source) {
+            Ok(m) if m.is_file() => read_file(source, name, MAX_VOLUME_BYTES).map(SubPath::File),
+            Ok(_) => Ok(SubPath::Shared { read_only: true }),
+            Err(e) => Err(refused(format!("{dest}: {e}"))),
+        };
+    }
+    let part = mounted(host.mounts)
+        .rfind(|m| m.at == source)
+        .ok_or_else(|| refused(format!("{dest}: {} is not a mount", source.display())))?;
+    if has("empty-dir") {
+        // The volume's directory on the node's disk, from the filesystem's root.
+        let uid = pod.file_name().unwrap_or_default().to_string_lossy();
+        let dir = format!("/{uid}/volumes/kubernetes.io~empty-dir/{volume}/");
+        return part
+            .root
+            .to_str()
+            .and_then(|r| r.split_once(&dir))
+            .map(|(_, sub)| SubPath::EmptyDir(sub.into()))
+            .ok_or_else(|| {
+                refused(format!(
+                    "{dest}: a subPath of the memory-backed emptyDir {volume} (one on disk works)"
+                ))
+            });
+    }
+    let of_the_pod = mounted(host.mounts)
+        .any(|m| m.at.starts_with(&volumes) && m.device == part.device && part.root.starts_with(&m.root));
+    if !of_the_pod {
         return Err(refused(format!(
-            "{dest}: a subPath of volume {volume}, which is not a Secret, ConfigMap, projected or downward-API \
-             volume"
+            "{dest}: a subPath of volume {volume}, which is not a volume mounted for the pod (hostPath volumes are \
+             not supported)"
         )));
     }
-    let name = Path::new(dest)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| check_relative_path("volume", n).is_ok())
-        .unwrap_or("file")
-        .to_string();
-    match std::fs::symlink_metadata(source) {
-        Ok(m) if m.is_file() => read_file(source, name, MAX_VOLUME_BYTES),
-        Ok(_) => Err(refused(format!(
-            "{dest}: a subPath directory (only single files of a volume are supported)"
-        ))),
-        Err(e) => Err(refused(format!("{dest}: {e}"))),
-    }
+    Ok(SubPath::Shared { read_only: false })
 }
 
 /// The host's view of an `emptyDir`: kubelet mounts a tmpfs for `medium: Memory`, sized to
@@ -336,6 +468,14 @@ mod tests {
         assert!(read_files(d.path()).is_err(), "too big");
     }
 
+    fn at(path: &str, source: Source) -> Delivery {
+        Delivery {
+            path: path.into(),
+            source,
+            read_only: false,
+        }
+    }
+
     #[test]
     fn resolve_sorts_volumes_into_kinds() {
         let pods = tempfile::tempdir().unwrap();
@@ -346,81 +486,149 @@ mod tests {
         let sub = pod.join("volume-subpaths/cfg/web/0");
         std::fs::create_dir_all(sub.parent().unwrap()).unwrap();
         std::fs::write(&sub, "server {}").unwrap();
-        let cache = pod.join("volumes/kubernetes.io~empty-dir/cache");
-        let mem = pod.join("volumes/kubernetes.io~empty-dir/mem");
-        std::fs::create_dir_all(&cache).unwrap();
-        std::fs::create_dir_all(&mem).unwrap();
-        let vols = vec![
-            ("/etc/cfg".to_string(), Source::Files(cfg.clone())),
-            (
-                "/etc/nginx/nginx.conf".to_string(),
+        let empty_dir = |name: &str| {
+            let dir = pod.join("volumes/kubernetes.io~empty-dir").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
+        };
+        let mem = empty_dir("mem");
+        let csi = pod.join("volumes/kubernetes.io~csi/pv/mount");
+        std::fs::create_dir_all(&csi).unwrap();
+        let log = pod.join("log");
+        std::fs::write(&log, "").unwrap();
+        let mut vols = vec![
+            at("/etc/cfg", Source::Files(cfg.clone())),
+            at(
+                "/etc/nginx/nginx.conf",
                 Source::SubPath {
                     pod: pod.clone(),
                     volume: "cfg".into(),
                     source: sub,
                 },
             ),
-            (
-                "/cache".to_string(),
+            at(
+                "/cache",
                 Source::EmptyDir {
                     name: "cache".into(),
-                    dir: cache,
+                    dir: empty_dir("cache"),
                 },
             ),
-            (
-                "/mem".to_string(),
+            at(
+                "/mem",
                 Source::EmptyDir {
                     name: "mem".into(),
                     dir: mem.clone(),
                 },
             ),
-            ("/run".to_string(), Source::Tmpfs { size: Some(1 << 20) }),
+            at("/run", Source::Tmpfs { size: Some(1 << 20) }),
+            at("/data", Source::Share(csi.clone())),
+            at("/dev/termination-log", Source::Share(log.clone())),
         ];
-        let is_tmpfs = |p: &Path| (p == mem).then_some(64u64 << 20);
-        let r = resolve(&vols, &is_tmpfs).unwrap();
+        vols[5].read_only = true;
+        let host = Host {
+            tmpfs: &|p: &Path| (p == mem).then_some(64u64 << 20),
+            mounts: "",
+        };
+        let r = resolve(&vols, &host).unwrap();
         let kinds: Vec<_> = r.volumes.iter().map(|v| v.kind.clone()).collect();
         assert_eq!(
             kinds,
             [
                 VolumeKind::Files { file: false },
                 VolumeKind::Files { file: true },
-                VolumeKind::EmptyDir { name: "cache".into() },
-                VolumeKind::Tmpfs {
-                    size_bytes: Some(64 << 20)
+                VolumeKind::EmptyDir {
+                    name: "cache".into(),
+                    sub_path: None
                 },
                 VolumeKind::Tmpfs {
-                    size_bytes: Some(1 << 20)
+                    size_bytes: Some(64 << 20),
+                    name: Some("mem".into())
+                },
+                VolumeKind::Tmpfs {
+                    size_bytes: Some(1 << 20),
+                    name: None
+                },
+                VolumeKind::Share {
+                    share: UNSHARED,
+                    file: false
+                },
+                VolumeKind::Share {
+                    share: UNSHARED,
+                    file: true
                 },
             ]
         );
-        assert!(r.pod_disk);
         assert_eq!(r.files.len(), 2);
         assert_eq!((r.files[0].index, r.files[0].dir.as_deref()), (0, Some(cfg.as_path())));
         assert_eq!(r.files[1].files[0].path, "nginx.conf");
         assert_eq!(r.files[1].dir, None);
+        let shares: Vec<_> = r
+            .shares
+            .iter()
+            .map(|s| (s.index, &s.path, s.file, s.read_only))
+            .collect();
+        assert_eq!(shares, [(5, &csi, false, true), (6, &log, true, false)]);
+        assert!(r.volumes[5].read_only && !r.volumes[6].read_only);
+        // Only directories and files: nothing of a volume's own device or socket.
+        let fifo = at("/x", Source::Share("/dev/null".into()));
+        assert!(resolve(&[fifo], &host).is_err());
     }
 
     #[test]
-    fn subpaths_of_other_volumes_and_directories_are_refused() {
+    fn subpaths_are_parts_of_the_pods_own_volumes() {
         let pods = tempfile::tempdir().unwrap();
         let pod = pods.path().join("uid");
-        std::fs::create_dir_all(pod.join("volumes/kubernetes.io~empty-dir/e")).unwrap();
-        std::fs::create_dir_all(pod.join("volumes/kubernetes.io~secret/s")).unwrap();
-        let file = pod.join("volume-subpaths/x/c/0");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, "x").unwrap();
-        let dir = pod.join("volume-subpaths/x/c/1");
-        std::fs::create_dir_all(&dir).unwrap();
-        for (volume, source) in [("e", &file), ("hostpath", &file), ("s", &dir)] {
-            let v = vec![(
-                "/x".to_string(),
-                Source::SubPath {
-                    pod: pod.clone(),
-                    volume: volume.into(),
-                    source: source.clone(),
-                },
-            )];
-            assert!(resolve(&v, &|_| None).is_err(), "{volume} {}", source.display());
+        for v in ["empty-dir/e", "empty-dir/mem", "secret/s"] {
+            std::fs::create_dir_all(pod.join(format!("volumes/kubernetes.io~{v}"))).unwrap();
         }
+        let subs = pod.join("volume-subpaths/x");
+        std::fs::create_dir_all(subs.join("dir")).unwrap();
+        std::fs::write(subs.join("file"), "x").unwrap();
+        let resolve = |volume: &str, name: &str, device: &str, root: &str| {
+            let mounts = format!(
+                "20 1 0:5 / / rw - ext4 /dev/a rw\n\
+                 30 20 0:9 /vol/1 {p}/volumes/kubernetes.io~csi/pv/mount rw shared:1 - xfs /dev/b rw\n\
+                 40 20 0:7 / {p}/volumes/kubernetes.io~empty-dir/mem rw - tmpfs tmpfs rw\n\
+                 50 20 {device} {root} {p}/volume-subpaths/x/{name} rw - x x rw\n",
+                p = pod.display()
+            );
+            let v = Source::SubPath {
+                pod: pod.clone(),
+                volume: volume.into(),
+                source: subs.join(name),
+            };
+            super::resolve(
+                &[at("/x", v)],
+                &Host {
+                    tmpfs: &|_| None,
+                    mounts: &mounts,
+                },
+            )
+        };
+        // Of a CSI volume, by the volume's mount.
+        for (name, file) in [("dir", false), ("file", true)] {
+            let r = resolve("data", name, "0:9", "/vol/1/a\\040b").unwrap();
+            assert_eq!((r.shares[0].file, r.shares[0].read_only), (file, false));
+        }
+        // Of the node's own filesystem (a hostPath), or another volume on the same device.
+        assert!(resolve("data", "dir", "0:5", "/etc").is_err());
+        assert!(resolve("data", "dir", "0:9", "/vol/10").is_err());
+        // Of an emptyDir on disk, which lives in the guest: the same part of it there.
+        let root = "/lib/kubelet/pods/uid/volumes/kubernetes.io~empty-dir/e/a\\040b/c";
+        assert_eq!(
+            resolve("e", "dir", "0:5", root).unwrap().volumes[0].kind,
+            VolumeKind::EmptyDir {
+                name: "e".into(),
+                sub_path: Some("a b/c".into())
+            }
+        );
+        assert!(resolve("e", "dir", "0:5", &root.replace("/uid/", "/other/")).is_err());
+        assert!(resolve("mem", "dir", "0:7", "/sub").is_err());
+        // Of a Secret: a file is copied, a directory served read-only.
+        assert_eq!(
+            resolve("s", "file", "0:5", "/x").unwrap().volumes[0].kind,
+            VolumeKind::Files { file: true }
+        );
+        assert!(resolve("s", "dir", "0:5", "/x").unwrap().shares[0].read_only);
     }
 }

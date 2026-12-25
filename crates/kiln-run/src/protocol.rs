@@ -49,6 +49,8 @@ pub enum Accepted {
 pub struct Protocol {
     /// The run's service names: the only ones `Exited.service` may name.
     services: Vec<String>,
+    /// Pod mode: the guest answers questions about its containers.
+    pod: bool,
     /// The version the guest's `Hello` announced (0 before it).
     version: u32,
     hello: bool,
@@ -64,6 +66,7 @@ impl Protocol {
     pub fn new(config: &Config) -> Self {
         Self {
             services: config.services.iter().map(|s| s.name.clone()).collect(),
+            pod: config.mode == kiln_proto::Mode::Pod,
             ..Self::default()
         }
     }
@@ -134,6 +137,12 @@ impl Protocol {
                 }
                 return Ok(Accepted::Exec);
             }
+            GuestMessage::ContainerUpdated(_) | GuestMessage::Stats(_) => {
+                if !self.pod || !self.running {
+                    return v(format!("{} outside a running pod", name(msg)));
+                }
+                return Ok(Accepted::Exec);
+            }
             GuestMessage::InitFailed(f) => {
                 let seen = if self.running { 7 } else { self.stage };
                 if f.stage < seen {
@@ -194,7 +203,9 @@ impl Protocol {
 pub fn version_refusal(guest: u32, config: &Config) -> Option<String> {
     let needed = config.required_version();
     (guest < needed).then(|| {
-        let what = if needed >= 3 {
+        let what = if needed >= 4 {
+            "pod mode needs"
+        } else if needed >= 3 {
             "build mode needs"
         } else {
             "the image's services need"
@@ -218,6 +229,8 @@ fn name(msg: &GuestMessage) -> &'static str {
         GuestMessage::ExecFailed(_) => "ExecFailed",
         GuestMessage::StepExited(_) => "StepExited",
         GuestMessage::StepSealed(_) => "StepSealed",
+        GuestMessage::ContainerUpdated(_) => "ContainerUpdated",
+        GuestMessage::Stats(_) => "Stats",
     }
 }
 
@@ -275,7 +288,7 @@ mod tests {
 
     #[test]
     fn versions_one_and_two_are_accepted_and_the_config_needs_its_own() {
-        for v in [1, 2, 3] {
+        for v in [1, 2, 3, 4] {
             let mut p = Protocol::default();
             assert_eq!(
                 p.accept(&GuestMessage::Hello(Hello { protocol: v })),
@@ -284,9 +297,9 @@ mod tests {
             assert_eq!(p.version(), v);
         }
         let mut p = Protocol::default();
-        let why = p.accept(&GuestMessage::Hello(Hello { protocol: 4 })).unwrap_err();
+        let why = p.accept(&GuestMessage::Hello(Hello { protocol: 5 })).unwrap_err();
         assert!(
-            why.0.contains("unsupported guest protocol 4 (this kiln speaks 1 to 3)"),
+            why.0.contains("unsupported guest protocol 5 (this kiln speaks 1 to 4)"),
             "{why}"
         );
         assert_eq!(version_refusal(1, &config(&[])), None);
@@ -497,8 +510,23 @@ mod tests {
             let (at, why) = run(msgs).unwrap_err();
             assert_eq!(at, msgs.len() - 1, "{msgs:?}: {why}");
         }
-        let (_, why) = run(&[GuestMessage::Hello(Hello { protocol: 4 })]).unwrap_err();
-        assert!(why.0.contains("unsupported guest protocol 4"), "{why}");
+        let (_, why) = run(&[GuestMessage::Hello(Hello { protocol: 5 })]).unwrap_err();
+        assert!(why.0.contains("unsupported guest protocol 5"), "{why}");
+    }
+
+    #[test]
+    fn only_a_pod_answers_questions() {
+        let stats = GuestMessage::Stats(Box::new(kiln_proto::Stats { id: 1, usage: None }));
+        assert!(run(&[hello(), stage(6), GuestMessage::Running, stats.clone()]).is_err());
+        let mut p = Protocol {
+            pod: true,
+            ..Protocol::default()
+        };
+        p.accept(&hello()).unwrap();
+        assert!(p.accept(&stats).is_err(), "before it runs");
+        p.accept(&stage(6)).unwrap();
+        p.accept(&GuestMessage::Running).unwrap();
+        assert_eq!(p.accept(&stats).unwrap(), Accepted::Exec);
     }
 
     #[test]

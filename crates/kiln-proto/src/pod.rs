@@ -24,8 +24,8 @@ const MAX_GROUPS: usize = 1024;
 /// `/dev` are not hardened.
 pub const CAP_SYS_ADMIN: u64 = 1 << 21;
 
-/// What a process may do in the guest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// What a process may do in the guest; by default nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Privileges {
     /// The capability bounding set, a bit per capability number.

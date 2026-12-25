@@ -5,12 +5,12 @@
 //! reported once the guest's `ExecExited` has arrived and its output streams have
 //! reached EOF, so its output is complete when its exit is known.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard};
 
-use kiln_proto::{ExecStream, GuestMessage, MAX_EXECS};
+use kiln_proto::{ExecStream, GuestMessage, MAX_EXECS, Usage};
 
 /// The exit code reported for an exec the VM's end cut short (killed, as runc reports
 /// the execs of a container whose init died).
@@ -19,15 +19,29 @@ pub const EXEC_KILLED: i32 = 137;
 /// Where an exec's events go, with its id.
 pub type ExecReport = Sender<(u32, ExecEvent)>;
 
-/// What happened to an exec, in this order: `Started` or `Failed`, then `Exited`.
+/// What happened to an exec (or a pod's container, which is one to the host), in this
+/// order: `Started` or `Failed`, then `Exited`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecEvent {
     Started,
     /// It never ran; the guest's message (untrusted: sanitise it before printing).
     Failed(String),
+    /// A container's memory ran out and the guest's kernel killed in it; `Exited` follows.
+    Oom,
     /// Its exit code, or `128 + signal`.
     Exited(i32),
 }
+
+/// A question the guest has yet to answer.
+pub enum Asked {
+    /// `None` when the container is not running.
+    Stats(Sender<Option<Usage>>),
+    /// `Err` is the guest's reason (untrusted: sanitise it before printing).
+    Update(Sender<Result<(), String>>),
+}
+
+/// The most questions open at once.
+const MAX_ASKED: usize = 256;
 
 /// Where an exec's stdio goes. With a terminal, `stdout` is the terminal's output
 /// and `stdin` its input, and `stderr` is unused.
@@ -83,20 +97,67 @@ impl Entry {
 }
 
 /// A session's execs.
-#[derive(Default)]
 pub struct Execs {
     map: Mutex<BTreeMap<u32, Entry>>,
+    /// The most at once.
+    max: usize,
+    /// What was asked of the guest, oldest first: it answers in order.
+    asked: Mutex<VecDeque<(u32, Asked)>>,
     /// The VM has ended: no exec is added any more.
     ended: Mutex<bool>,
 }
 
+impl Default for Execs {
+    fn default() -> Self {
+        Self::new(MAX_EXECS)
+    }
+}
+
 impl Execs {
+    pub fn new(max: usize) -> Self {
+        Self {
+            map: Mutex::default(),
+            max,
+            asked: Mutex::default(),
+            ended: Mutex::default(),
+        }
+    }
+
+    /// Records a question about container `id`, and sends it with `send` (false: it was
+    /// not sent) before another can get in between.
+    pub fn ask(&self, id: u32, what: Asked, send: impl FnOnce() -> bool) -> Result<(), String> {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if *self.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+            return Err("the VM has ended".into());
+        }
+        if asked.len() >= MAX_ASKED || !send() {
+            return Err("the guest is busy".into());
+        }
+        asked.push_back((id, what));
+        Ok(())
+    }
+
+    /// The guest's answer: it must be to the oldest question.
+    fn answered(&self, msg: &GuestMessage) -> Result<(), String> {
+        let oldest = self.asked.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match (msg, oldest) {
+            (GuestMessage::Stats(s), Some((id, Asked::Stats(to)))) if s.id == id => {
+                let _ = to.send(s.usage.clone());
+            }
+            (GuestMessage::ContainerUpdated(u), Some((id, Asked::Update(to)))) if u.id == id => {
+                let _ = to.send(u.error.clone().map_or(Ok(()), Err));
+            }
+            _ => return Err("an answer to nothing the host asked".into()),
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Entry>> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Records an exec the host is about to start. Refused for a reused id, beyond
-    /// [`MAX_EXECS`] at once, and once the VM has ended.
+    /// the most at once, and once the VM has ended.
     pub fn add(&self, id: u32, tty: bool, streams: ExecStreams, report: ExecReport) -> Result<(), String> {
         if *self.ended.lock().unwrap_or_else(|e| e.into_inner()) {
             return Err("the VM has ended".into());
@@ -105,8 +166,8 @@ impl Execs {
         if id == 0 || map.contains_key(&id) {
             return Err(format!("exec id {id} is in use"));
         }
-        if map.len() >= MAX_EXECS {
-            return Err(format!("at most {MAX_EXECS} execs run at once"));
+        if map.len() >= self.max {
+            return Err(format!("at most {} execs run at once", self.max));
         }
         map.insert(
             id,
@@ -130,6 +191,10 @@ impl Execs {
             GuestMessage::ExecStarted(m) => (m.id, "ExecStarted"),
             GuestMessage::ExecExited(m) => (m.id, "ExecExited"),
             GuestMessage::ExecFailed(m) => (m.id, "ExecFailed"),
+            GuestMessage::Stats(_) | GuestMessage::ContainerUpdated(_) => {
+                drop(map);
+                return self.answered(msg);
+            }
             _ => return Ok(()),
         };
         let Some(e) = map.get_mut(&id) else {
@@ -146,6 +211,9 @@ impl Execs {
             }
             (GuestMessage::ExecExited(x), State::Started) => {
                 e.state = State::Exited(x.exit_code());
+                if x.oom {
+                    e.send(id, ExecEvent::Oom);
+                }
                 Self::settle(&mut map, id);
             }
             (_, state) => return Err(format!("{name} for exec {id} in state {state:?}")),
@@ -205,6 +273,8 @@ impl Execs {
     /// fails, the others are killed).
     pub fn end(&self) {
         *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        // Whoever asked learns that there is no answer.
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut map = self.lock();
         for (id, e) in std::mem::take(&mut *map) {
             match e.state {
@@ -274,6 +344,7 @@ mod tests {
             id,
             signaled: false,
             code,
+            oom: false,
         })
     }
 
@@ -340,5 +411,53 @@ mod tests {
         assert!(events.contains(&(3, ExecEvent::Failed("the VM ended before the exec started".into()))));
         assert_eq!(events.len(), MAX_EXECS);
         assert!(x.add(100, false, streams(false), tx).is_err(), "after the end");
+    }
+
+    #[test]
+    fn answers_come_in_the_order_of_the_questions() {
+        let e = Execs::default();
+        let stats = |id| {
+            let (tx, rx) = channel();
+            e.ask(id, Asked::Stats(tx), || true).unwrap();
+            rx
+        };
+        let (a, b) = (stats(1), stats(2));
+        let answer = |id| {
+            GuestMessage::Stats(Box::new(kiln_proto::Stats {
+                id,
+                usage: (id == 1).then(Usage::default),
+            }))
+        };
+        e.guest(&answer(1)).unwrap();
+        e.guest(&answer(2)).unwrap();
+        assert_eq!((a.recv().unwrap(), b.recv().unwrap()), (Some(Usage::default()), None));
+        assert!(e.guest(&answer(2)).is_err(), "not asked");
+        let _rx = stats(3);
+        assert!(e.guest(&answer(4)).is_err(), "another's");
+        // The end answers whoever still waits, and nothing is asked after it.
+        let c = stats(5);
+        e.end();
+        assert!(c.recv().is_err());
+        assert!(e.ask(6, Asked::Stats(channel().0), || true).is_err());
+    }
+
+    #[test]
+    fn an_oom_kill_comes_before_the_exit() {
+        let (e, tx, rx) = execs();
+        e.add(1, false, streams(false), tx).unwrap();
+        e.guest(&started(1)).unwrap();
+        for p in [ExecStream::Stdout, ExecStream::Stderr] {
+            e.connect(1, p).unwrap();
+            e.output_closed(1);
+        }
+        e.guest(&GuestMessage::ExecExited(ExecExited {
+            id: 1,
+            signaled: true,
+            code: 9,
+            oom: true,
+        }))
+        .unwrap();
+        let got: Vec<_> = rx.try_iter().map(|(_, e)| e).collect();
+        assert_eq!(got, [ExecEvent::Started, ExecEvent::Oom, ExecEvent::Exited(137)]);
     }
 }

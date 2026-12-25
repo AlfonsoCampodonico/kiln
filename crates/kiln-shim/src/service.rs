@@ -5,14 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use containerd_shim::protos::cgroups_v2::metrics::{CPUStat, MemoryEvents, MemoryStat, Metrics, PidsStat};
 use containerd_shim::protos::events::task::{
-    TaskCreate, TaskDelete, TaskExecAdded, TaskExecStarted, TaskExit, TaskIO, TaskStart,
+    TaskCreate, TaskDelete, TaskExecAdded, TaskExecStarted, TaskExit, TaskIO, TaskOOM, TaskStart,
 };
+use containerd_shim::protos::protobuf::well_known_types::any::Any;
 use containerd_shim::protos::protobuf::well_known_types::timestamp::Timestamp;
-use containerd_shim::protos::protobuf::{MessageDyn, MessageField};
+use containerd_shim::protos::protobuf::{Message, MessageDyn, MessageField};
 use containerd_shim::protos::topics::{
     TASK_CREATE_EVENT_TOPIC, TASK_DELETE_EVENT_TOPIC, TASK_EXEC_ADDED_EVENT_TOPIC, TASK_EXEC_STARTED_EVENT_TOPIC,
-    TASK_EXIT_EVENT_TOPIC, TASK_START_EVENT_TOPIC,
+    TASK_EXIT_EVENT_TOPIC, TASK_OOM_EVENT_TOPIC, TASK_START_EVENT_TOPIC,
 };
 use containerd_shim::protos::ttrpc::{self, Code};
 use containerd_shim::protos::types::introspection::{RuntimeInfo, RuntimeVersion};
@@ -26,8 +28,7 @@ use crate::rootfs::RootfsMount;
 use crate::settings::{RuntimeOptions, Settings};
 use containerd_shim::protos::types::task::ProcessInfo;
 
-use crate::tasks::{Backend, CreateTask, Event, Launch, Status, Stdio, Tasks};
-use crate::translate::Resources;
+use crate::tasks::{Backend, CreateTask, Event, ExecLaunch, Launch, Status, Stdio, Tasks};
 use crate::{RUNTIME_ID, cgroup, mounts, netconf, oci, rootfs, translate};
 
 /// The RuntimeInfo annotation that has containerd hand erofs snapshots over unmounted
@@ -35,7 +36,8 @@ use crate::{RUNTIME_ID, cgroup, mounts, netconf, oci, rootfs, translate};
 pub const ALLOW_MOUNTS: &str = "containerd.io/runtime-allow-mounts";
 pub const ALLOWED_MOUNTS: &str = "mkdir/*,format/*,erofs";
 
-/// Everything a container's VM worker needs, decided by the shim from the request.
+/// Everything a container and (when it is the first) its pod's VM need, decided by the
+/// shim from the request.
 #[derive(Debug, Clone, Default)]
 pub struct VmLaunch {
     pub namespace: String,
@@ -44,28 +46,36 @@ pub struct VmLaunch {
     /// The erofs layer files, lowest first.
     pub layers: Vec<PathBuf>,
     pub process: kiln_proto::Process,
-    pub hostname: String,
-    pub resources: Resources,
-    pub tty: bool,
-    pub interactive: bool,
+    pub privileges: kiln_proto::Privileges,
+    pub limits: kiln_proto::Limits,
+    /// It shares the pod's PID namespace.
+    pub pod_pids: bool,
     /// The pod netns the VM joins (and is attached to, design §6.1).
     pub netns: Option<PathBuf>,
-    /// The container's cgroup v2 directory.
-    pub cgroup: Option<PathBuf>,
     pub resolv: Resolv,
-    /// Lines for the container's log before it starts.
-    pub warnings: Vec<String>,
     /// The container's volumes, with the files volumes' content.
     pub volumes: crate::volumes::Resolved,
-    /// The pod (its sandbox's id), whose disk holds its `emptyDir`s.
-    pub pod: Option<String>,
+    pub pod: PodInfo,
 }
 
-impl Default for Resources {
-    fn default() -> Self {
-        Resources {
-            cpus: 1,
-            memory_mib: 1024,
+/// The container's pod, from its sandbox's spec; without CRI, from the container's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodInfo {
+    pub hostname: Option<String>,
+    /// The cgroup v2 directory for the pod's VM.
+    pub cgroup: Option<PathBuf>,
+    /// What the pod's memory limits come to, in bytes.
+    pub memory: Option<u64>,
+}
+
+impl PodInfo {
+    fn new(spec: &Spec) -> Self {
+        PodInfo {
+            hostname: spec.hostname.clone().filter(|h| !h.is_empty()),
+            cgroup: spec
+                .cgroups_path()
+                .and_then(|p| cgroup::resolve(p, Path::new(cgroup::ROOT))),
+            memory: spec.sandbox_memory(),
         }
     }
 }
@@ -165,13 +175,56 @@ pub fn read_resolv_conf(path: &Path, sandbox_id: Option<&str>) -> Option<String>
     Some(text)
 }
 
-/// What a create request runs (design §7.1, §7.2, §5.2). `pod_hostname` is the
-/// hostname of the task's pod sandbox; `load` finds the settings.
+/// A task's usage as cgroup v2 metrics, which containerd reads by this type name.
+const METRICS: &str = "io.containerd.cgroups.v2.Metrics";
+
+fn metrics(u: &kiln_proto::Usage) -> Result<Any> {
+    let mut m = Metrics::new();
+    let mut cpu = CPUStat::new();
+    cpu.usage_usec = u.cpu_usage_us;
+    cpu.user_usec = u.cpu_user_us;
+    cpu.system_usec = u.cpu_system_us;
+    cpu.nr_periods = u.cpu_periods;
+    cpu.nr_throttled = u.cpu_throttled;
+    cpu.throttled_usec = u.cpu_throttled_us;
+    m.cpu = MessageField::some(cpu);
+    let mut memory = MemoryStat::new();
+    memory.usage = u.memory_bytes;
+    memory.usage_limit = u.memory_limit_bytes;
+    memory.anon = u.memory_anon;
+    memory.file = u.memory_file;
+    memory.active_anon = u.memory_active_anon;
+    memory.inactive_anon = u.memory_inactive_anon;
+    memory.active_file = u.memory_active_file;
+    memory.inactive_file = u.memory_inactive_file;
+    memory.slab = u.memory_slab;
+    memory.kernel_stack = u.memory_kernel_stack;
+    memory.pgfault = u.page_faults;
+    memory.pgmajfault = u.major_page_faults;
+    m.memory = MessageField::some(memory);
+    let mut events = MemoryEvents::new();
+    events.oom = u.oom_events;
+    events.oom_kill = u.oom_kills;
+    m.memory_events = MessageField::some(events);
+    let mut pids = PidsStat::new();
+    pids.current = u.pids;
+    pids.limit = u.pids_limit;
+    m.pids = MessageField::some(pids);
+    let mut any = Any::new();
+    any.type_url = METRICS.into();
+    any.value = m
+        .write_to_bytes()
+        .map_err(|e| Error::Internal(format!("the metrics: {e}")))?;
+    Ok(any)
+}
+
+/// What a create request runs (design §7.1, §7.2, §5.2). `pod` is the task's pod, from
+/// its sandbox; `load` finds the settings.
 pub fn launch(
     req: &api::CreateTaskRequest,
     spec: &Spec,
     namespace: &str,
-    pod_hostname: Option<&str>,
+    pod: Option<&PodInfo>,
     load: &dyn Fn(Option<&RuntimeOptions>) -> Result<Settings>,
 ) -> Result<Launch> {
     if spec.kind() == TaskKind::Sandbox {
@@ -183,6 +236,16 @@ pub fn launch(
         return Ok(Launch::Pause {
             netns: spec.netns().map(Path::to_path_buf),
         });
+    }
+    let (process, privileges) = translate::guest_process(spec)?;
+    // A device plugin's, say. A privileged container has the guest's own instead.
+    if let Some(d) = spec.linux.iter().flat_map(|l| &l.devices).next()
+        && !privileges.privileged()
+    {
+        return Err(Error::invalid(format!(
+            "kiln cannot give a VM the host device {}",
+            d.path
+        )));
     }
     let settings = load(runtime_options(req)?.as_ref())?;
     let checked = mounts::check(spec)?;
@@ -202,23 +265,27 @@ pub fn launch(
         .and_then(|p| read_resolv_conf(p, spec.group()))
         .map(|t| netconf::resolv(&t))
         .unwrap_or_default();
+    let mounts = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let host = crate::volumes::Host {
+        tmpfs: &crate::volumes::host_tmpfs,
+        mounts: &mounts,
+    };
+    let pod = pod.cloned().unwrap_or_else(|| PodInfo::new(spec));
     Ok(Launch::Vm(Box::new(VmLaunch {
         namespace: namespace.into(),
         task_id: req.id.clone(),
         layers,
-        process: translate::guest_process(spec)?,
-        hostname: translate::hostname(spec, pod_hostname, &req.id),
-        resources: translate::resources(spec, &settings),
-        tty: req.terminal,
-        interactive: !req.stdin.is_empty(),
+        process,
+        privileges,
+        limits: translate::spec_limits(spec),
+        pod_pids: spec.pod_pids(),
         netns: spec.netns().map(Path::to_path_buf),
-        cgroup: spec
-            .cgroups_path()
-            .and_then(|p| cgroup::resolve(p, Path::new(cgroup::ROOT))),
         resolv,
-        warnings: Vec::new(),
-        volumes: crate::volumes::resolve(&checked.volumes, &crate::volumes::host_tmpfs)?,
-        pod: spec.group().map(String::from),
+        volumes: crate::volumes::resolve(&checked.volumes, &host)?,
+        pod: PodInfo {
+            hostname: Some(translate::hostname(spec, pod.hostname.as_deref(), &req.id)),
+            ..pod
+        },
         settings,
     })))
 }
@@ -233,8 +300,8 @@ pub struct Service {
     namespace: String,
     exit: Arc<ExitSignal>,
     load: LoadSettings,
-    /// Each pod's hostname, from its sandbox's spec, for its containers.
-    hostnames: Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// Each pod, from its sandbox's spec, for its containers.
+    pods: Arc<std::sync::Mutex<std::collections::HashMap<String, PodInfo>>>,
 }
 
 impl Service {
@@ -249,7 +316,7 @@ impl Service {
             namespace: namespace.into(),
             exit,
             load: Arc::new(Settings::load),
-            hostnames: Arc::default(),
+            pods: Arc::default(),
         }
     }
 
@@ -266,18 +333,18 @@ impl Service {
 impl containerd_shim::Task for Service {
     fn create(&self, _ctx: &TtrpcContext, req: api::CreateTaskRequest) -> TtrpcResult<api::CreateTaskResponse> {
         let spec = oci::read_spec(Path::new(&req.bundle)).map_err(status)?;
-        let pod_hostname = {
-            let mut names = self.hostnames.lock().unwrap_or_else(|e| e.into_inner());
-            match (spec.kind(), spec.group(), spec.hostname.as_deref()) {
-                (TaskKind::Sandbox, Some(group), Some(h)) => {
-                    names.insert(group.into(), h.into());
+        let pod = {
+            let mut pods = self.pods.lock().unwrap_or_else(|e| e.into_inner());
+            match (spec.kind(), spec.group()) {
+                (TaskKind::Sandbox, Some(group)) => {
+                    pods.insert(group.into(), PodInfo::new(&spec));
                     None
                 }
-                (_, Some(group), _) => names.get(group).cloned(),
+                (_, Some(group)) => pods.get(group).cloned(),
                 _ => None,
             }
         };
-        let launch = launch(&req, &spec, &self.namespace, pod_hostname.as_deref(), &*self.load).map_err(status)?;
+        let launch = launch(&req, &spec, &self.namespace, pod.as_ref(), &*self.load).map_err(status)?;
         let pid = self
             .tasks
             .create(CreateTask {
@@ -401,15 +468,39 @@ impl containerd_shim::Task for Service {
             .spec
             .as_ref()
             .ok_or_else(|| status(Error::invalid("the exec has no process spec")))?;
-        let (process, terminal) = translate::exec_process(&spec.value).map_err(status)?;
+        let (process, privileges, terminal) = translate::exec_process(&spec.value).map_err(status)?;
         let stdio = Stdio {
             stdin: req.stdin.clone(),
             stdout: req.stdout.clone(),
             stderr: req.stderr.clone(),
             terminal: terminal || req.terminal,
         };
-        self.tasks.exec(&req.id, &req.exec_id, process, stdio).map_err(status)?;
+        let launch = ExecLaunch {
+            process,
+            privileges,
+            stdio,
+        };
+        self.tasks.exec(&req.id, &req.exec_id, &launch).map_err(status)?;
         Ok(api::Empty::new())
+    }
+
+    fn update(&self, _ctx: &TtrpcContext, req: api::UpdateTaskRequest) -> TtrpcResult<api::Empty> {
+        let resources: oci::Resources = match req.resources.as_ref() {
+            Some(any) => serde_json::from_slice(&any.value)
+                .map_err(|e| status(Error::invalid(format!("the update's resources: {e}"))))?,
+            None => return Ok(api::Empty::new()),
+        };
+        self.tasks
+            .update(&req.id, &|l| translate::limits(&resources, l))
+            .map_err(status)?;
+        Ok(api::Empty::new())
+    }
+
+    fn stats(&self, _ctx: &TtrpcContext, req: api::StatsRequest) -> TtrpcResult<api::StatsResponse> {
+        let usage = self.tasks.stats(&req.id).map_err(status)?;
+        let mut resp = api::StatsResponse::new();
+        resp.stats = MessageField::some(metrics(&usage).map_err(status)?);
+        Ok(resp)
     }
 
     fn resize_pty(&self, _ctx: &TtrpcContext, req: api::ResizePtyRequest) -> TtrpcResult<api::Empty> {
@@ -471,6 +562,11 @@ fn publish(publisher: &RemotePublisher, namespace: &str, event: Event) {
             e.container_id = id;
             e.pid = pid;
             (TASK_START_EVENT_TOPIC, Box::new(e))
+        }
+        Event::Oom { id } => {
+            let mut e = TaskOOM::new();
+            e.container_id = id;
+            (TASK_OOM_EVENT_TOPIC, Box::new(e))
         }
         Event::Exit { id, pid, exit } => {
             let mut e = TaskExit::new();
@@ -748,6 +844,35 @@ mod tests {
     }
 
     #[test]
+    fn updates_and_stats_through_the_service() {
+        let (s, backend) = service();
+        let dir = bundle(CONTAINER);
+        s.create(&ctx(), create_req("c1", dir.path(), vec![mount("erofs", "/l")]))
+            .unwrap();
+        let mut start = api::StartRequest::new();
+        start.id = "c1".into();
+        s.start(&ctx(), start).unwrap();
+        let mut any = Any::new();
+        any.type_url = "types.containerd.io/opencontainers/runtime-spec/1/LinuxResources".into();
+        any.value = br#"{"memory":{"limit":1048576},"cpu":{"shares":2,"quota":50000,"period":100000}}"#.to_vec();
+        let mut req = api::UpdateTaskRequest::new();
+        req.id = "c1".into();
+        req.resources = MessageField::some(any);
+        s.update(&ctx(), req.clone()).unwrap();
+        let l = *backend.get("c1").limits.lock().unwrap();
+        assert_eq!((l.memory_bytes, l.cpu_weight), (Some(1 << 20), Some(1)));
+        req.resources.as_mut().unwrap().value = b"no".to_vec();
+        assert_eq!(code(s.update(&ctx(), req).unwrap_err()), Code::INVALID_ARGUMENT);
+        let mut stats = api::StatsRequest::new();
+        stats.id = "c1".into();
+        let any = s.stats(&ctx(), stats).unwrap().stats.unwrap();
+        assert_eq!(any.type_url, "io.containerd.cgroups.v2.Metrics");
+        let m = Metrics::parse_from_bytes(&any.value).unwrap();
+        assert_eq!((m.memory.usage, m.memory.usage_limit), (4096, 1 << 20));
+        assert_eq!(m.pids.limit, u64::MAX);
+    }
+
+    #[test]
     fn kill_signal_zero_checks_and_out_of_range_is_refused() {
         let (s, backend) = service();
         let dir = bundle(CONTAINER);
@@ -785,7 +910,7 @@ mod tests {
     fn launch_translates_the_spec() {
         let dir = bundle(CONTAINER);
         let spec = oci::read_spec(dir.path()).unwrap();
-        let mut req = create_req(
+        let req = create_req(
             "c1",
             dir.path(),
             vec![
@@ -793,12 +918,15 @@ mod tests {
                 mount("erofs", "/snap/1/layer.erofs"),
             ],
         );
-        req.terminal = true;
-        req.stdin = "/fifo/in".into();
-        let Launch::Vm(v) = launch(&req, &spec, "k8s.io", Some("p2"), &|_| Ok(settings())).unwrap() else {
+        let pod = PodInfo {
+            hostname: Some("p2".into()),
+            cgroup: Some("/sys/fs/cgroup/kubepods/s1".into()),
+            memory: Some(1 << 30),
+        };
+        let Launch::Vm(v) = launch(&req, &spec, "k8s.io", Some(&pod), &|_| Ok(settings())).unwrap() else {
             panic!("a container is a VM");
         };
-        assert_eq!(v.hostname, "p2", "the pod's hostname");
+        assert_eq!(v.pod, pod, "the sandbox's, not the container's own");
         assert_eq!(
             v.layers,
             [
@@ -807,7 +935,16 @@ mod tests {
             ]
         );
         assert_eq!(v.process.entrypoint, ["echo", "hi"]);
-        assert!(v.tty && v.interactive);
+        assert_eq!(v.limits, kiln_proto::Limits::default());
+        let mut devices = spec.clone();
+        devices.linux = Some(oci::Linux {
+            devices: vec![oci::Device {
+                path: "/dev/nvidia0".into(),
+            }],
+            ..Default::default()
+        });
+        let err = launch(&req, &devices, "k8s.io", None, &|_| Ok(settings())).unwrap_err();
+        assert!(err.to_string().contains("/dev/nvidia0"), "{err}");
         assert_eq!((v.namespace.as_str(), v.task_id.as_str()), ("k8s.io", "c1"));
     }
 

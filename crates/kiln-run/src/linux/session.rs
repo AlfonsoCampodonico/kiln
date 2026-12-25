@@ -51,21 +51,24 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiln_proto::{
-    Config, EXEC_HEADER, EXIT_INFRA, ExecSignal, ExecStart, ExecStream, ExecWindowSize, Exited, FileUpdate,
-    GuestMessage, HostMessage, InitFailed, Shutdown, Signal, WindowSize, port, read_message, write_message,
+    Config, ContainerStart, ContainerUpdate, EXEC_HEADER, EXIT_INFRA, ExecSignal, ExecStart, ExecStream,
+    ExecWindowSize, Exited, FileUpdate, GuestMessage, HostMessage, InitFailed, MAX_EXECS, MAX_FRAME, MAX_POD_PROCESSES,
+    Message as _, Mode, Shutdown, Signal, StatsRequest, Usage, WindowSize, port, read_message, write_message,
 };
 use rustix::event::{PollFd, PollFlags, poll};
 use vmkit::{EndReason, Vm, VmEnd};
 
 use crate::error::{Error, Result};
 use crate::escape::{Escape, Key};
-use crate::exec::{ExecReport, ExecStreams, Execs, Relay};
+use crate::exec::{Asked, ExecReport, ExecStreams, Execs, Relay};
 use crate::protocol::{Accepted, Protocol, version_refusal};
 
 /// How many host messages may wait for the guest to read them.
 const QUEUE: usize = 64;
 /// How long one control write may block before the guest counts as not reading.
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the guest has to plug in memory it was given.
+const PLUG_WAIT: Duration = Duration::from_secs(10);
 /// How long an exec stream has to send its header.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long `update_files` waits for room in the queue before it gives up.
@@ -155,6 +158,15 @@ enum Event {
     Terminate,
     Shutdown,
     Kill,
+    /// Set the VM's pluggable memory to this many MiB.
+    Plug(u32, Sender<std::result::Result<(), String>>),
+}
+
+/// A growing VM's request, until the guest has the memory.
+struct Plugging {
+    mib: u32,
+    until: Instant,
+    done: Sender<std::result::Result<(), String>>,
 }
 
 /// Controls a running session from other threads (signals, the terminal).
@@ -286,6 +298,59 @@ impl Handle {
         true
     }
 
+    /// Starts a pod's container (pod mode), as [`Handle::exec`] starts an exec: its id is
+    /// one, and [`Handle::exec_signal`] and [`Handle::exec_window_size`] reach it.
+    pub fn container(
+        &self,
+        mut start: ContainerStart,
+        streams: ExecStreams,
+        report: ExecReport,
+    ) -> std::result::Result<(), String> {
+        start.stdin = streams.stdin.is_some();
+        let (id, tty) = (start.id, start.tty.is_some());
+        let msg = HostMessage::ContainerStart(Box::new(start));
+        let size = msg.payload().len();
+        if size >= MAX_FRAME as usize {
+            return Err(format!(
+                "its command, environment and mounts take {size} bytes, more than the guest accepts"
+            ));
+        }
+        self.execs.add(id, tty, streams, report)?;
+        self.queue(Out::Msg(msg), true);
+        Ok(())
+    }
+
+    /// Changes a container's limits; the answer comes on the channel, which closes without
+    /// one when the VM ends.
+    pub fn update_container(
+        &self,
+        update: ContainerUpdate,
+    ) -> std::result::Result<Receiver<std::result::Result<(), String>>, String> {
+        let (tx, rx) = channel();
+        let msg = Out::Msg(HostMessage::ContainerUpdate(update));
+        self.execs
+            .ask(update.id, Asked::Update(tx), || self.out.try_send(msg).is_ok())?;
+        Ok(rx)
+    }
+
+    /// Asks for a container's usage; as [`Handle::update_container`].
+    pub fn stats(&self, id: u32) -> std::result::Result<Receiver<Option<Usage>>, String> {
+        let (tx, rx) = channel();
+        let msg = Out::Msg(HostMessage::StatsRequest(StatsRequest { id }));
+        self.execs
+            .ask(id, Asked::Stats(tx), || self.out.try_send(msg).is_ok())?;
+        Ok(rx)
+    }
+
+    /// Sets how much of the VM's pluggable memory (`VmSpec::hotplug_memory_mib`) the guest
+    /// has. The answer comes once the guest has it all; for less than before, once the VMM
+    /// has been asked, as the guest gives back what it can.
+    pub fn plug_memory(&self, mib: u32) -> Receiver<std::result::Result<(), String>> {
+        let (tx, rx) = channel();
+        let _ = self.events.send(Event::Plug(mib, tx));
+        rx
+    }
+
     /// Any host message (tests).
     #[doc(hidden)]
     pub fn send(&self, msg: HostMessage) {
@@ -375,6 +440,9 @@ pub struct Session {
     drain: Arc<Drain>,
     /// The last count of moved bytes seen, and when it last changed.
     moved: (u64, Instant),
+    /// The pluggable memory last asked for, and who waits for it.
+    plugged: u32,
+    plugging: Option<Plugging>,
 }
 
 /// The connections drained after the VM ends, and the bytes the output streams
@@ -452,6 +520,14 @@ pub(super) fn bind(base: &Path, p: u32) -> Result<UnixListener> {
     Ok(l)
 }
 
+/// Listens for the guest's connections to vsock port `p`, for the caller to serve.
+pub fn listen_on(vm: &dyn Vm, p: u32) -> Result<UnixListener> {
+    let base = vm
+        .vsock_socket()
+        .ok_or_else(|| Error::refused("the VM has no vsock device"))?;
+    bind(base, p)
+}
+
 impl Session {
     /// Listens on the ports `config` needs, then starts the guest.
     pub fn start(vm: Box<dyn Vm>, config: Config, streams: Streams, opts: SessionOptions) -> Result<Self> {
@@ -460,7 +536,9 @@ impl Session {
             .ok_or_else(|| Error::refused("the VM has no vsock device"))?
             .to_path_buf();
         let mut ports = vec![port::CONTROL];
-        if config.tty.is_some() {
+        if config.mode == Mode::Pod {
+            // Every process's stdio is on the exec port, which `opts.exec` adds.
+        } else if config.tty.is_some() {
             ports.push(port::TTY);
         } else {
             if config.interactive {
@@ -480,7 +558,11 @@ impl Session {
         let (stream_tx, stream_rx) = channel();
         let (wake_r, wake) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).map_err(std::io::Error::from)?;
         let drain = Arc::new(Drain::default());
-        let execs = Arc::new(Execs::default());
+        let execs = Arc::new(Execs::new(if config.mode == Mode::Pod {
+            MAX_POD_PROCESSES
+        } else {
+            MAX_EXECS
+        }));
         let files = Arc::new(FileBudget::default());
         let proto = Protocol::new(&config);
         // Taken before the VM starts, so a guest can never ask for `Config` before it
@@ -542,6 +624,8 @@ impl Session {
             interrupts: 0,
             drain,
             moved: (0, now),
+            plugged: 0,
+            plugging: None,
         };
         s.vm.start()?;
         s.started = Instant::now();
@@ -730,6 +814,7 @@ impl Session {
                 self.give_up();
             }
         }
+        self.note_plugged(now);
         self.note_moved();
         if self.done() {
             return;
@@ -743,6 +828,47 @@ impl Session {
             Ok(e) => self.handle_event(e),
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {}
         }
+    }
+
+    fn plug(&mut self, mib: u32, done: Sender<std::result::Result<(), String>>) {
+        if self.end.is_some() {
+            return;
+        }
+        if let Err(e) = self.vm.plug_memory(mib) {
+            let _ = done.send(Err(e.to_string()));
+            return;
+        }
+        let grows = mib > self.plugged;
+        self.plugged = mib;
+        // A request that replaces another leaves the first one's answer to be "no".
+        self.plugging = None;
+        if grows {
+            self.plugging = Some(Plugging {
+                mib,
+                until: Instant::now() + PLUG_WAIT,
+                done,
+            });
+        } else {
+            let _ = done.send(Ok(()));
+        }
+    }
+
+    /// Answers a growing VM's request once the guest has the memory, or has had its time.
+    fn note_plugged(&mut self, now: Instant) {
+        let Some(p) = self.plugging.take() else { return };
+        if self.end.is_some() {
+            return;
+        }
+        let answer = match self.vm.plugged_memory() {
+            Ok(got) if got >= p.mib => Ok(()),
+            Ok(_) if now < p.until => {
+                self.plugging = Some(p);
+                return;
+            }
+            Ok(got) => Err(format!("the guest plugged in {got} of {} MiB", p.mib)),
+            Err(e) => Err(e.to_string()),
+        };
+        let _ = p.done.send(answer);
     }
 
     fn set_end(&mut self, end: Option<VmEnd>) {
@@ -792,6 +918,7 @@ impl Session {
                         self.expect_end(now, FINAL_MESSAGE);
                     }
                     GuestMessage::ExecStarted(_) | GuestMessage::ExecExited(_) | GuestMessage::ExecFailed(_) => {}
+                    GuestMessage::ContainerUpdated(_) | GuestMessage::Stats(_) => {}
                     // Refused by the protocol outside build mode.
                     GuestMessage::StepExited(_) | GuestMessage::StepSealed(_) => {}
                 }
@@ -806,6 +933,7 @@ impl Session {
             Event::Interrupt | Event::Terminate | Event::Shutdown | Event::Kill if self.end.is_some() => {
                 self.cut = true;
             }
+            Event::Plug(mib, done) => self.plug(mib, done),
             Event::Interrupt => {
                 self.interrupts += 1;
                 if self.interrupts >= 2 {
