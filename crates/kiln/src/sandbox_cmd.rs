@@ -291,6 +291,9 @@ mod linux {
         // The run writes it, from a directory of its own.
         let dir = std::path::absolute(dir)?;
         let paused = connect(&run)?.snapshot(&dir, stop).map_err(said)?;
+        while stop && alive(&run) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let shown = clean_line(&dir.display().to_string());
         if as_json {
             let v = json!({"dir": dir.display().to_string(), "pausedMs": paused.as_millis() as u64, "stopped": stop});

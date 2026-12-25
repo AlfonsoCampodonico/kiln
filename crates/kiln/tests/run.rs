@@ -925,9 +925,14 @@ fn persisted_disks_are_reused_and_guarded() {
     let sidecar: serde_json::Value =
         serde_json::from_slice(&std::fs::read(f._dirs[0].path().join("data.img.kiln.json")).unwrap()).unwrap();
     assert_eq!(sidecar["layers"].as_array().map(Vec::len), Some(1), "{sidecar}");
-    // No scratch directory was made for the run, and none is left.
-    let scratch: Vec<_> = std::fs::read_dir(f.store.join("scratch")).unwrap().flatten().collect();
-    assert!(scratch.is_empty(), "{scratch:?}");
+    // The run made no scratch disk, and leaves no scratch directory unless it is kept.
+    let keep = std::env::var_os("KILN_TEST_KEEP").is_some_and(|v| v == "1");
+    let scratch: Vec<_> = std::fs::read_dir(f.store.join("scratch"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert!(scratch.is_empty() || keep, "{scratch:?}");
+    assert!(scratch.iter().all(|d| !d.join("scratch.img").exists()), "{scratch:?}");
     let o = f.output(&["--persist", d, "busybox", "--", "cat", "/keep"]);
     assert_eq!((code(&o), text(&o.stdout)), (0, "kept\n".into()), "{}", text(&o.stderr));
     // Never shrunk.
