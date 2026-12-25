@@ -83,8 +83,7 @@ pub struct WarmSpec {
     pub cache_slots: usize,
     /// The size of the cache disks to come.
     pub cache_disk_bytes: u64,
-    /// The output disk the caller created, as in [`BuildSpec`].
-    pub output: PathBuf,
+    /// The size of the output disk to come.
     pub output_size: u64,
     pub memory_mib: u32,
     pub cpus: u8,
@@ -100,13 +99,16 @@ pub struct WarmBuild {
     pub layers: Vec<PathBuf>,
     pub root: usize,
     pub cache_disks: Vec<(PathBuf, String)>,
+    /// The output disk the caller created, of the warm VM's `output_size`.
+    pub output: PathBuf,
     pub network: bool,
     pub source_date_epoch: Option<u64>,
 }
 
 impl WarmSpec {
-    /// The VM as it boots: every slot holds a placeholder, `layer` or one of `caches`.
-    pub fn boot_spec(&self, layer: &std::path::Path, caches: &[PathBuf]) -> BuildSpec {
+    /// The VM as it boots: every slot holds a placeholder, `layer` or one of `caches`, and so
+    /// does the output disk's.
+    pub fn boot_spec(&self, layer: &std::path::Path, caches: &[PathBuf], output: PathBuf) -> BuildSpec {
         BuildSpec {
             vmm: self.vmm,
             kernel: self.kernel.clone(),
@@ -118,7 +120,7 @@ impl WarmSpec {
                 .enumerate()
                 .map(|(i, p)| (p.clone(), format!("/unused/{i}")))
                 .collect(),
-            output: self.output.clone(),
+            output,
             output_size: self.output_size,
             network: true,
             memory_mib: self.memory_mib,
@@ -157,6 +159,7 @@ impl BuildSpec {
             layers,
             root: build.root,
             cache_disks: build.cache_disks.clone(),
+            output: build.output.clone(),
             network: build.network,
             source_date_epoch: build.source_date_epoch,
             ..self.clone()
@@ -645,19 +648,19 @@ mod tests {
             layer_slots: 5,
             cache_slots: 2,
             cache_disk_bytes: 1 << 30,
-            output: "/out".into(),
             output_size: 1 << 30,
             memory_mib: 512,
             cpus: 1,
             scratch_bytes: 1 << 30,
             boot_timeout: Duration::from_secs(30),
         };
-        let boot = warm.boot_spec("/slot".as_ref(), &["/c0".into(), "/c1".into()]);
+        let boot = warm.boot_spec("/slot".as_ref(), &["/c0".into(), "/c1".into()], "/o".into());
         boot.check(17).unwrap();
         let build = WarmBuild {
             layers: vec!["/l0".into(), "/l1".into(), "/l2".into()],
             root: 2,
             cache_disks: vec![("/cache".into(), "/root/.cache".into())],
+            output: "/out".into(),
             network: true,
             source_date_epoch: Some(0),
         };

@@ -576,7 +576,6 @@ fn warm(spec: &BuildSpec) -> (WarmSpec, WarmBuild) {
         layer_slots: 6,
         cache_slots: 3,
         cache_disk_bytes: 128 << 20,
-        output: spec.output.clone(),
         output_size: spec.output_size,
         memory_mib: spec.memory_mib,
         cpus: spec.cpus,
@@ -587,6 +586,7 @@ fn warm(spec: &BuildSpec) -> (WarmSpec, WarmBuild) {
         layers: spec.layers.clone(),
         root: spec.root,
         cache_disks: spec.cache_disks.clone(),
+        output: spec.output.clone(),
         network: spec.network,
         source_date_epoch: spec.source_date_epoch,
     };

@@ -72,6 +72,20 @@ enum Event {
     Eof(Stream),
 }
 
+fn check_output(spec: &BuildSpec) -> Result<()> {
+    let len = std::fs::metadata(&spec.output)
+        .map_err(|e| Error::refused(format!("the output disk {}: {e}", spec.output.display())))?
+        .len();
+    if len != spec.output_size {
+        return Err(Error::refused(format!(
+            "the output disk {} has {len} bytes, not {}",
+            spec.output.display(),
+            spec.output_size
+        )));
+    }
+    Ok(())
+}
+
 /// The size of the file behind a layer slot no build has filled: sparse, and larger than any
 /// layer, so that a guest that has not yet noticed the swap never finds its disk too small.
 const LAYER_SLOT_BYTES: u64 = 256 << 30;
@@ -141,16 +155,7 @@ impl BuildVm {
     fn launch(store: &Store, spec: BuildSpec, warm: bool) -> Result<Self> {
         let vmm = backend(spec.vmm).discover()?;
         spec.check(vmm.capabilities().available_devices())?;
-        let len = std::fs::metadata(&spec.output)
-            .map_err(|e| Error::refused(format!("the output disk {}: {e}", spec.output.display())))?
-            .len();
-        if len != spec.output_size {
-            return Err(Error::refused(format!(
-                "the output disk {} has {len} bytes, not {}",
-                spec.output.display(),
-                spec.output_size
-            )));
-        }
+        check_output(&spec)?;
         let bin = std::fs::read(&spec.init)?;
         let init_layer = kiln_image::init_layer(&bin, &store.tmp_dir())?;
 
@@ -670,7 +675,8 @@ impl WarmVm {
         let caches = (0..warm.cache_slots)
             .map(|i| slot(format!("cache-{i}"), warm.cache_disk_bytes))
             .collect::<Result<Vec<_>>>()?;
-        let mut vm = BuildVm::launch(store, warm.boot_spec(&layer, &caches), true)?;
+        let output = slot("output".into(), warm.output_size)?;
+        let mut vm = BuildVm::launch(store, warm.boot_spec(&layer, &caches, output), true)?;
         vm.wait_for("boot", BuildProtocol::greeted)?;
         // The VMM holds the placeholders open; their names are not needed again.
         Ok(Self { vm })
@@ -689,10 +695,12 @@ impl WarmVm {
         let spec = b.spec.with(build)?;
         let first_cache = b.spec.layers.len();
         spec.check(b.vm.capabilities().available_devices())?;
+        check_output(&spec)?;
         let config = spec.config(b.exit_method);
         config.validate()?;
         let disks =
             (build.layers.iter().enumerate()).chain((first_cache..).zip(build.cache_disks.iter().map(|(p, _)| p)));
+        b.vm.swap_disk(Config::OUTPUT_DISK as usize, &build.output)?;
         for (i, path) in disks {
             b.vm.swap_disk(BuildSpec::layer_disk(i) as usize, path)?;
         }
