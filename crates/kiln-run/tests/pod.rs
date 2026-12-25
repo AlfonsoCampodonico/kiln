@@ -6,6 +6,7 @@
 mod support;
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -172,6 +173,8 @@ fn a_pod(backend: vmkit::Backend) {
     let Some(c) = Case::new(backend) else { return };
     let base = &fixtures().base;
     let host = tempfile::tempdir().unwrap();
+    // The container's root has no capabilities, and the directory isn't its own.
+    std::fs::set_permissions(host.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     std::fs::write(host.path().join("from-host"), "of the host\n").unwrap();
     let layers = base.iter().map(|p| std::fs::File::open(p).unwrap().into()).collect();
     let immutable = Options {
