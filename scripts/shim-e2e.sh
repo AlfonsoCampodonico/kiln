@@ -197,13 +197,19 @@ mkdir -p "$KP5/kubernetes.io~empty-dir/www"
 chmod 0777 "$KP5/kubernetes.io~empty-dir/www"
 WWW="[ { \"container_path\": \"/www\", \"host_path\": \"$KP5/kubernetes.io~empty-dir/www\" } ]"
 P5=$(pod p5)
+# As kubelet asks for without shareProcessNamespace; CRI's default is the pod's PIDs.
+OWN_PIDS='{ "security_context": { "namespace_options": { "pid": 1 } } }'
 SIDE=$(container p5 "$P5" sidecar '["sh", "-c", "touch /only-here; exec httpd -f -p 9000 -h /www"]' "$WWW")
-C=$(container p5 "$P5" app '["sh", "-c", "echo from the app > /www/page; for i in $(seq 50); do wget -qO- http://127.0.0.1:9000/page && break; sleep 0.2; done; [ -e /only-here ] && echo shared root; echo host=$(hostname) pid=$$; exit 5"]' "$WWW")
+C=$(container p5 "$P5" app '["sh", "-c", "echo from the app > /www/page; for i in $(seq 50); do wget -qO- http://127.0.0.1:9000/page && break; sleep 0.2; done; [ -e /only-here ] && echo shared root; echo host=$(hostname) pid=$$; exit 5"]' "$WWW" "$OWN_PIDS")
 code=$(exited "$C" 60)
 out=$(cri logs "$C" 2>&1)
 if [ "$code" = 5 ] && echo "$out" | grep -q "from the app" && echo "$out" | grep -q "host=p5 pid=1" \
   && ! echo "$out" | grep -q "shared root" && [ "$(state "$SIDE")" = CONTAINER_RUNNING ]; then pass sidecar; else
   fail sidecar "exit $code, sidecar $(state "$SIDE"): $(echo "$out" | tail -5 | tr '\n' ' ')"; fi
+C=$(container p5 "$P5" sees-all '["sh", "-c", "ps | grep -c [h]ttpd"]')
+code=$(exited "$C" 60)
+if [ "$code" = 0 ] && [ "$(cri logs "$C" 2>&1)" = 1 ]; then pass shared-pids; else
+  fail shared-pids "exit $code: $(cri logs "$C" 2>&1 | tail -3)"; fi
 
 # 7. One container out of memory is reported as OOMKilled, and the sidecar lives on.
 C=$(container p5 "$P5" hungry '["tail", "/dev/zero"]' '[]' '{ "resources": { "memory_limit_in_bytes": 33554432 } }')

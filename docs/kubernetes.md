@@ -142,7 +142,7 @@ crictl rm "$CTR"; crictl stopp "$POD"; crictl rmp "$POD"
 - HTTP to the pod IP from the node;
 - the metadata and node deny list, with another pod reachable;
 - stop with an ignored SIGTERM;
-- a sidecar that an app reaches on `localhost` and through an `emptyDir`;
+- a sidecar that an app reaches on `localhost` and through an `emptyDir`, and a container that shares the pod's PIDs;
 - a container killed for its memory while the sidecar lives on, reported as `OOMKilled`;
 - stats, and more CPU and memory for a running container;
 - exec, an exec readiness probe, a tty exec and a missing command;
