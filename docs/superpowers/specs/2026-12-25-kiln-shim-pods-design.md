@@ -22,7 +22,7 @@ The VM boots at the first container's `Create` and ends with the pod. If the VM 
 
 A container whose process does not die within 10 seconds of SIGKILL takes the VM with it: containerd must be able to rely on the kill.
 
-## 2. Protocol 4: pod mode
+## 2. Protocol 5: pod mode
 
 `Mode::Pod` boots a VM without a workload. The host then starts containers over the connection that `exec` already uses:
 

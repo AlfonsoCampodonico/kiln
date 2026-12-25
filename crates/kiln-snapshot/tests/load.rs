@@ -91,7 +91,7 @@ fn assemble_refuses_a_non_empty_dest_and_a_missing_chunk() {
         Err(SnapshotError::DestNotEmpty(_))
     ));
     assert!(matches!(
-        write_lazy(&loaded, out.path()),
+        write_lazy(&store, &loaded, out.path()),
         Err(SnapshotError::DestNotEmpty(_))
     ));
     // A lazily pulled snapshot has no chunks yet: assemble says so.
@@ -110,7 +110,7 @@ fn lazy_json_lists_every_file() {
     let (_h, store) = store();
     let loaded = load(&store, &built(&store)).unwrap();
     let out = tempfile::tempdir().unwrap();
-    write_lazy(&loaded, out.path()).unwrap();
+    write_lazy(&store, &loaded, out.path()).unwrap();
     let mut names: Vec<_> = fs::read_dir(out.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())

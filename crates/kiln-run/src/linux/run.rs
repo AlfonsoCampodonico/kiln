@@ -2,22 +2,28 @@
 //! directory and disks, boot through vmkit, run the session, report.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kiln_image::artifacts::RegistryFetcher;
-use kiln_proto::{ExitMethod, GUEST_CID};
+use kiln_proto::sanitize::clean_line;
+use kiln_proto::{Config, ExitMethod, GUEST_CID};
 use kiln_store::Store;
-use vmkit::{Backend, Disk, GuestExit, NetSpec, VmSpec, Vmm, VsockSpec};
+use vmkit::{Backend, Disk, GuestExit, NetSpec, RestoreDisk, RestoreSpec, SnapshotBundle, VmSpec, Vmm, VsockSpec};
 
 use super::console::ConsoleRelay;
-use super::session::{Handle, Outcome, Session, SessionOptions, Streams};
+use super::control;
+use super::restore::RestoreOptions;
+use super::session::{Handle, Outcome, Session, SessionOptions, Snapshot, Streams};
 use crate::config::{self, Runtime};
 use crate::console::{TAIL_LINES, tail};
 use crate::error::{Error, Result};
 use crate::options::{DEFAULT_DISK, Egress, NetOptions, Protocol, RunOptions, VmmKind};
 use crate::persist;
 use crate::prepare::{self, InitLayer};
+use crate::record::{self, Record};
 use crate::rundir::{self, Identity, RUN_INFO_VERSION, RunDir, RunInfo, ScratchDir, ScratchInfo};
+use crate::runs;
 
 /// The kernel command line (spec §8.3); vmkit appends the console and its backend's parameters.
 pub const CMDLINE: [&str; 7] = [
@@ -120,6 +126,7 @@ pub fn vm_spec(
         tap: None,
         console_log: console_log.to_path_buf(),
         run_dir: run_dir.to_path_buf(),
+        scratch_dir: None,
     }
 }
 
@@ -208,17 +215,152 @@ fn egress_warnings(n: &NetSpec, outbound: &[std::net::IpAddr]) -> Vec<String> {
     out
 }
 
+/// Refuses `allow=` exceptions that cannot work, and warns about wide ones.
+fn check_egress(net: Option<&NetSpec>, notice: &mut dyn FnMut(&str)) -> Result<()> {
+    let Some(n) = net else { return Ok(()) };
+    // pasta gives the VM's namespace the host's outbound addresses, so the guest
+    // can never reach them (finding 4.1): an exception for one alone is refused,
+    // a wider one that includes one is warned about.
+    let outbound: Vec<std::net::IpAddr> = (vmkit::net::outbound_address().map(Into::into).into_iter())
+        .chain(
+            vmkit::net::host_has_ipv6()
+                .then(vmkit::net::outbound_addresses6)
+                .into_iter()
+                .flatten()
+                .map(Into::into),
+        )
+        .collect();
+    n.check_allow(&outbound)
+        .map_err(|e| Error::refused(format!("--egress: {e}")))?;
+    for w in egress_warnings(n, &outbound) {
+        notice(&w);
+    }
+    Ok(())
+}
+
+/// Where a run's directories go, once what dead runs left behind is cleaned up.
+struct Place {
+    base: PathBuf,
+    scratch_base: PathBuf,
+    boot_id: String,
+    hostname: String,
+}
+
+/// A run's directories, recorded in its run.json.
+struct Dirs {
+    run: RunDir,
+    scratch: ScratchDir,
+    info: RunInfo,
+}
+
+impl Place {
+    /// `disk` is the run's `--persist` disk.
+    fn clean(store: &Store, disk: Option<&rundir::DiskId>, notice: &mut dyn FnMut(&str)) -> Result<Self> {
+        let base = rundir::base_dir()?;
+        let (boot_id, hostname) = (rundir::boot_id(), rundir::hostname());
+        // Before a --persist disk is opened: a killed VMM that will not die (or could
+        // not be killed) and used the same disk may still hold it, and refuses the run.
+        let reaped = rundir::kill_orphans(
+            &base,
+            &boot_id,
+            &hostname,
+            rundir::alive,
+            rundir::kill_identity,
+            rundir::ORPHAN_WAIT,
+        );
+        for line in rundir::reaped_notices(&reaped, disk)? {
+            notice(&line);
+        }
+        let cleanup = rundir::clean_stale(&base, &boot_id, &hostname, rundir::alive);
+        if let Some(note) = cleanup.notice(&base) {
+            notice(&note);
+        }
+        // On the store's filesystem, not the run directory's tmpfs (spec §5.3, rev 2.9).
+        // Those whose run directories are gone (a reboot or a logout emptied them) are
+        // swept by their own identity.
+        let scratch_base = rundir::scratch_base(store.root())?;
+        let swept = rundir::clean_stale_scratch(
+            &scratch_base,
+            &boot_id,
+            &hostname,
+            rundir::alive,
+            std::time::SystemTime::now(),
+        );
+        if let Some(note) = swept.scratch_notice(&scratch_base) {
+            notice(&note);
+        }
+        Ok(Self {
+            base,
+            scratch_base,
+            boot_id,
+            hostname,
+        })
+    }
+
+    /// A new run's directories; `name` must not be a live run's.
+    fn create(self, name: Option<&str>, vmm: VmmKind, image: &str, keep: bool) -> Result<Dirs> {
+        let mut run = RunDir::create(&self.base)?;
+        if keep {
+            run.keep();
+        }
+        let info = RunInfo {
+            version: RUN_INFO_VERSION,
+            id: run.id.clone(),
+            name: name.map(String::from),
+            started: rundir::unix_now(),
+            kiln: rundir::identity(std::process::id()).ok_or_else(|| Error::refused("cannot read /proc/self/stat"))?,
+            vmm: None,
+            vmm_kind: vmm.name().into(),
+            image: image.into(),
+            custom_kernel: None,
+            custom_init: None,
+            keep,
+            scratch_dir: Some(self.scratch_base.join(&run.id).display().to_string()),
+            persist: None,
+            boot_id: self.boot_id,
+            hostname: self.hostname,
+        };
+        // Recorded before the scratch directory exists, so a stale cleanup always knows of it.
+        match name {
+            Some(name) => runs::claim(&self.base, name, &info, || run.write_info(&info))?,
+            None => run.write_info(&info)?,
+        }
+        let mut scratch = ScratchDir::create(&self.scratch_base, &ScratchInfo::from(&info))?;
+        if keep {
+            scratch.keep();
+        }
+        Ok(Dirs { run, scratch, info })
+    }
+}
+
+impl Dirs {
+    /// Records the VMM that now runs.
+    fn record_vmm(&mut self, notice: &mut dyn FnMut(&str)) -> Result<()> {
+        self.info.vmm = vmm_identity(&self.run.path);
+        if self.info.vmm.is_none() {
+            notice(
+                "warning: could not read the VMM's identity for run.json; if kiln is killed, its run directory \
+                 may be cleaned up while the VMM is still exiting",
+            );
+        }
+        self.run.write_info(&self.info)?;
+        self.scratch.write_info(&ScratchInfo::from(&self.info))
+    }
+}
+
+fn keep_run_dir() -> bool {
+    std::env::var_os("KILN_KEEP_RUN_DIR").is_some_and(|v| v == "1")
+}
+
 /// The end of a run's state. The scratch directory goes first: while run.json
 /// lasts, it records it. When kiln gave up on a VMM that may still run (and use
 /// the disks), both directories are left for a later run, whose orphan reaper
 /// finds the VMM by its run.json and kills it before anything (a `--persist` disk
 /// above all) is reused; the persisted disk's lock is held while this process
 /// lives.
-fn release(scratch_dir: Option<ScratchDir>, run_dir: RunDir, persist: Option<persist::Persisted>, vmm_lost: bool) {
+fn release(scratch_dir: ScratchDir, run_dir: RunDir, persist: Option<persist::Persisted>, vmm_lost: bool) {
     if vmm_lost {
-        if let Some(d) = scratch_dir {
-            d.leave();
-        }
+        scratch_dir.leave();
         run_dir.leave();
         if let Some(p) = persist {
             p.hold();
@@ -230,12 +372,88 @@ fn release(scratch_dir: Option<ScratchDir>, run_dir: RunDir, persist: Option<per
     }
 }
 
+/// What a run was made from: what its snapshots record.
+struct Origin {
+    store: Store,
+    /// But for `protocol`, which the guest says when it is suspended.
+    record: Record,
+    /// An init layer built for this run, not yet in the store.
+    built_init: Option<PathBuf>,
+}
+
+/// Controls a run from other threads: its session, and snapshots with their record.
+#[derive(Clone)]
+pub struct RunHandle {
+    pub session: Handle,
+    origin: Arc<Origin>,
+}
+
+impl RunHandle {
+    /// A handle of a session that [`Run`] did not start (tests). `built_init` is an init
+    /// layer that is not in the store.
+    #[doc(hidden)]
+    pub fn new(session: Handle, store: Store, record: Record, built_init: Option<PathBuf>) -> Self {
+        let origin = Arc::new(Origin {
+            store,
+            record,
+            built_init,
+        });
+        Self { session, origin }
+    }
+
+    /// The guest's config.
+    pub fn config(&self) -> &Config {
+        &self.origin.record.config
+    }
+
+    /// Snapshots the run into `dest` (created 0700; or an empty directory), with its
+    /// `kiln.json`, so that [`Run::restore`] can start it again. See [`Handle::snapshot`].
+    pub fn snapshot(&self, dest: &Path, stop: bool) -> std::result::Result<Snapshot, String> {
+        let shown = clean_line(&dest.display().to_string());
+        let made = match record::make_dir(dest) {
+            Ok(made) => made,
+            Err(e) => return Err(format!("{shown}: {e}")),
+        };
+        let taken = self.snapshot_into(dest, stop);
+        if taken.is_err() && made {
+            // This call's own directory, holding part of a snapshot at most.
+            let _ = std::fs::remove_dir_all(dest);
+        }
+        taken
+    }
+
+    fn snapshot_into(&self, dest: &Path, stop: bool) -> std::result::Result<Snapshot, String> {
+        // First: once the source is stopped there is no second try.
+        if let Some(path) = &self.origin.built_init {
+            let put = || -> Result<()> {
+                self.origin.store.put_bytes(&std::fs::read(path)?)?;
+                Ok(())
+            };
+            put().map_err(|e| format!("adding the init layer to the store: {e}"))?;
+        }
+        let snapshot = self.session.snapshot(dest, stop)?;
+        let record = Record {
+            protocol: snapshot.protocol,
+            ..self.origin.record.clone()
+        };
+        record
+            .write(dest)
+            .map_err(|e| format!("writing {}: {e}", record::FILE))?;
+        Ok(snapshot)
+    }
+}
+
 /// A run in progress.
 pub struct Run {
     session: Session,
     console: ConsoleRelay,
-    /// Dropped before `run_dir`, whose run.json records it; none with `--persist`.
-    scratch_dir: Option<ScratchDir>,
+    /// Dropped before the directories: it listens in `run_dir`.
+    control: Option<control::Server>,
+    handle: RunHandle,
+    name: String,
+    /// Dropped before `run_dir`, whose run.json records it. With `--persist` it holds no
+    /// disk, only what snapshots write.
+    scratch_dir: ScratchDir,
     run_dir: RunDir,
     /// The `--persist` disk, locked until the VMM is gone; its sidecar is written
     /// once the guest is running.
@@ -255,9 +473,8 @@ pub struct Report {
     pub outcome: Outcome,
     /// The sanitised end of the console when the run failed (T8).
     pub console_tail: Vec<String>,
-    /// The run directory and the scratch directory (none with `--persist`), when
-    /// kept (`KILN_KEEP_RUN_DIR=1`).
-    pub kept: Option<(PathBuf, Option<PathBuf>)>,
+    /// The run directory and the scratch directory, when kept (`KILN_KEEP_RUN_DIR=1`).
+    pub kept: Option<(PathBuf, PathBuf)>,
     /// The VMM's own logs, in the run directory.
     pub vmm_logs: Vec<PathBuf>,
     /// Guest memory, and whether the VMM's memory was limited to it plus 256 MiB.
@@ -331,25 +548,7 @@ impl Run {
         let check = || if interrupted() { Err(Error::Interrupted) } else { Ok(()) };
         opts.check()?;
         let net = opts.net.as_ref().map(net_spec);
-        if let Some(n) = &net {
-            // pasta gives the VM's namespace the host's outbound addresses, so the guest
-            // can never reach them (finding 4.1): an exception for one alone is refused,
-            // a wider one that includes one is warned about.
-            let outbound: Vec<std::net::IpAddr> = (vmkit::net::outbound_address().map(Into::into).into_iter())
-                .chain(
-                    vmkit::net::host_has_ipv6()
-                        .then(vmkit::net::outbound_addresses6)
-                        .into_iter()
-                        .flatten()
-                        .map(Into::into),
-                )
-                .collect();
-            n.check_allow(&outbound)
-                .map_err(|e| Error::refused(format!("--egress: {e}")))?;
-            for w in egress_warnings(n, &outbound) {
-                notice(&w);
-            }
-        }
+        check_egress(net.as_ref(), notice)?;
         // The Lima VM's dev loop (spec §10): the macOS store's latest convert of the
         // image, resolved by the tag the import set.
         let mut imported = None;
@@ -395,84 +594,25 @@ impl Run {
             notice("warning: no systemd user session for a cgroup: the VM's memory and CPU use are not limited");
         }
 
-        let base = rundir::base_dir()?;
-        let (boot_id, hostname) = (rundir::boot_id(), rundir::hostname());
-        // Before a --persist disk is opened: a killed VMM that will not die (or could
-        // not be killed) and used the same disk may still hold it, and refuses the run.
-        let reaped = rundir::kill_orphans(
-            &base,
-            &boot_id,
-            &hostname,
-            rundir::alive,
-            rundir::kill_identity,
-            rundir::ORPHAN_WAIT,
-        );
         let disk = opts.persist.as_deref().and_then(rundir::DiskId::of);
-        for line in rundir::reaped_notices(&reaped, disk.as_ref())? {
-            notice(&line);
-        }
-        let cleanup = rundir::clean_stale(&base, &boot_id, &hostname, rundir::alive);
-        if let Some(note) = cleanup.notice(&base) {
-            notice(&note);
-        }
-        // On the store's filesystem, not the run directory's tmpfs (spec §5.3, rev 2.9).
-        // Those whose run directories are gone (a reboot or a logout emptied them) are
-        // swept by their own identity.
-        let scratch_base = rundir::scratch_base(store.root())?;
-        let swept = rundir::clean_stale_scratch(
-            &scratch_base,
-            &boot_id,
-            &hostname,
-            rundir::alive,
-            std::time::SystemTime::now(),
-        );
-        if let Some(note) = swept.scratch_notice(&scratch_base) {
-            notice(&note);
-        }
-        let mut run_dir = RunDir::create(&base)?;
-        let keep = std::env::var_os("KILN_KEEP_RUN_DIR").is_some_and(|v| v == "1");
-        if keep {
-            run_dir.keep();
-        }
-        // A persisted disk replaces the run's scratch directory (spec §9.4).
-        let scratch_path = opts.persist.is_none().then(|| scratch_base.join(&run_dir.id));
-        let mut info = RunInfo {
-            version: RUN_INFO_VERSION,
-            id: run_dir.id.clone(),
-            boot_id,
-            hostname,
-            kiln: rundir::identity(std::process::id()).ok_or_else(|| Error::refused("cannot read /proc/self/stat"))?,
-            vmm: None,
-            vmm_kind: opts.vmm.name().into(),
-            image: opts.image.clone(),
-            custom_kernel: prepared.custom_kernel.as_ref().map(|p| p.display().to_string()),
-            custom_init: prepared.custom_init.as_ref().map(|p| p.display().to_string()),
-            keep,
-            scratch_dir: scratch_path.as_ref().map(|p| p.display().to_string()),
-            persist: None,
-        };
-        // Recorded before it exists, so a stale cleanup always knows of it.
-        run_dir.write_info(&info)?;
-        let mut scratch_dir = match &scratch_path {
-            Some(_) => Some(ScratchDir::create(&scratch_base, &ScratchInfo::from(&info))?),
-            None => None,
-        };
-        if keep && let Some(d) = &mut scratch_dir {
-            d.keep();
-        }
+        let place = Place::clean(store, disk.as_ref(), notice)?;
+        let keep = keep_run_dir();
+        let mut dirs = place.create(opts.name.as_deref(), opts.vmm, &opts.image, keep)?;
+        dirs.info.custom_kernel = prepared.custom_kernel.as_ref().map(|p| p.display().to_string());
+        dirs.info.custom_init = prepared.custom_init.as_ref().map(|p| p.display().to_string());
 
         // The pinned kiln-init's layer is a blob in the store, opened by the VMM while
         // the lock is held; one built from --init goes in the run directory.
-        let init_layer = match &prepared.init {
-            InitLayer::Stored(path) => path.clone(),
+        let (init_layer, built_init) = match &prepared.init {
+            InitLayer::Stored(path) => (path.clone(), None),
             InitLayer::Built(bytes) => {
-                let path = run_dir.path.join("init.erofs");
+                let path = dirs.run.path.join("init.erofs");
                 std::fs::write(&path, bytes)?;
-                path
+                (path.clone(), Some(path))
             }
         };
-        let (scratch, scratch_bytes, persist_file) = match (&opts.persist, &scratch_dir) {
-            (Some(path), _) => {
+        let (scratch, scratch_bytes, persist_file) = match &opts.persist {
+            Some(path) => {
                 // Locked first, then decided on and applied under the lock.
                 let (disk, lines) = persist::open(
                     path,
@@ -488,16 +628,15 @@ impl Run {
                 let size = disk.file().metadata()?.len();
                 // Recorded with the VMM's identity below: a later run's reaper tells
                 // whether a VMM that will not die holds this disk.
-                info.persist = rundir::DiskId::of(path);
+                dirs.info.persist = rundir::DiskId::of(path);
                 (std::fs::canonicalize(path)?, size, Some(disk))
             }
-            (None, Some(dir)) => {
-                let path = dir.path.join("scratch.img");
+            None => {
+                let path = dirs.scratch.path.join("scratch.img");
                 let size = opts.disk.unwrap_or(DEFAULT_DISK);
                 kiln_image::scratch::create_scratch(&path, size)?;
                 (path, size, None)
             }
-            (None, None) => return Err(Error::refused("no scratch directory for the run")),
         };
         let window = if opts.tty { super::tty::window_size() } else { None };
         let config = config::build(
@@ -505,7 +644,7 @@ impl Run {
             &prepared.services,
             opts,
             &Runtime {
-                hostname: config::hostname(&run_dir.id),
+                hostname: config::hostname(&dirs.run.id),
                 layers: prepared.layers.len() as u32,
                 scratch_bytes,
                 exit_method: exit_method(vmm.as_ref()),
@@ -515,8 +654,8 @@ impl Run {
             },
         )?;
         check()?;
-        let console = ConsoleRelay::start(&run_dir.path)?;
-        let spec = vm_spec(
+        let console = ConsoleRelay::start(&dirs.run.path)?;
+        let mut spec = vm_spec(
             &prepared.kernel,
             &init_layer,
             &scratch,
@@ -525,23 +664,30 @@ impl Run {
             opts.memory_mib,
             net,
             &console.fifo,
-            &run_dir.path,
+            &dirs.run.path,
         );
+        // Where a snapshot's memory goes: never the run directory's tmpfs.
+        spec.scratch_dir = Some(dirs.scratch.path.clone());
         let vm = vmm.create(&spec)?;
-        info.vmm = vmm_identity(&run_dir.path);
-        if info.vmm.is_none() {
-            notice(
-                "warning: could not read the VMM's identity for run.json; if kiln is killed, its run directory \
-                 may be cleaned up while the VMM is still exiting",
-            );
-        }
-        run_dir.write_info(&info)?;
-        if let Some(d) = &scratch_dir {
-            d.write_info(&ScratchInfo::from(&info))?;
-        }
+        dirs.record_vmm(notice)?;
         drop(lock);
-        // Dropping the VM kills it; the run's directories go with `run_dir` and `scratch_dir`.
+        // Dropping the VM kills it; the run's directories go with `dirs`.
         check()?;
+        let origin = Origin {
+            store: store.clone(),
+            record: Record {
+                version: record::VERSION,
+                protocol: 0,
+                image: clean_line(&opts.image),
+                manifest: prepared.manifest.to_string(),
+                arch: prepared.arch.clone(),
+                init: prepared.init_digest.to_string(),
+                layers: prepared.layers.iter().map(ToString::to_string).collect(),
+                config: config.clone(),
+                net: opts.net.as_ref().map(record::NetPolicy::of),
+            },
+            built_init,
+        };
         let session = Session::start(
             vm,
             config,
@@ -555,20 +701,195 @@ impl Run {
                     END_TIMEOUT
                 },
                 escape_keys: opts.tty && opts.interactive,
+                exec: true,
                 ..SessionOptions::default()
             },
         )?;
-        Ok(Run {
+        Ok(Self::assemble(
             session,
             console,
-            scratch_dir,
-            run_dir,
-            persist: persist_file,
-            keep,
-            vmm: opts.vmm,
-            memory_mib: opts.memory_mib,
+            dirs,
+            persist_file,
+            origin,
+            opts.vmm,
+            opts.memory_mib,
             limited,
-        })
+            notice,
+        ))
+    }
+
+    /// Restores a snapshot that [`RunHandle::snapshot`] took, as a new run: as [`Run::start`],
+    /// with everything but the network's policy taken from the bundle.
+    pub fn restore(
+        store: &Store,
+        opts: &RestoreOptions,
+        streams: Streams,
+        notice: &mut dyn FnMut(&str),
+        interrupted: &dyn Fn() -> bool,
+    ) -> Result<Self> {
+        let check = || if interrupted() { Err(Error::Interrupted) } else { Ok(()) };
+        opts.check()?;
+        let bundle = SnapshotBundle {
+            dir: std::path::absolute(&opts.bundle)?,
+        };
+        let vm_info = bundle.info()?;
+        let mut record = Record::read(&bundle.dir)?;
+        if record.arch != prepare::host_arch() {
+            return Err(Error::refused(format!(
+                "the snapshot is of a {} guest, and this host is {}",
+                clean_line(&record.arch),
+                prepare::host_arch()
+            )));
+        }
+        let kind: VmmKind = vm_info
+            .vmm
+            .name
+            .parse()
+            .map_err(|e: String| Error::refused(format!("the snapshot's VMM: {}", clean_line(&e))))?;
+        if vm_info.net != record.config.network.is_some() {
+            return Err(Error::refused(
+                "the bundle and its kiln.json disagree about the network",
+            ));
+        }
+        let net = match (&opts.net, vm_info.net) {
+            (Some(n), true) => Some(n.clone()),
+            (None, true) => Some(NetOptions::default()),
+            (Some(_), false) => {
+                return Err(Error::refused(
+                    "the snapshot was taken without --net, so a restore cannot add a network (--egress, -p)",
+                ));
+            }
+            (None, false) => None,
+        };
+        let spec = net.as_ref().map(net_spec);
+        check_egress(spec.as_ref(), notice)?;
+        if let (Some(ours), Some(theirs)) = (&net, &record.net) {
+            let ours = record::NetPolicy::of(ours);
+            if ours != *theirs {
+                notice(&format!(
+                    "note: the snapshot was taken with --egress {}; this restore uses {}",
+                    clean_line(&theirs.describe()),
+                    ours.describe()
+                ));
+            }
+        }
+        check()?;
+        // Held until the VMM has every blob open (spec §5.2).
+        let lock = store.lock_shared()?;
+        let (init, layers) = record.blobs(store, &prepare::CompiledPins, &RegistryFetcher::from_env())?;
+        let vmm = backend(kind).discover()?;
+        let limited = vmkit::cgroups_available();
+        if !limited {
+            notice("warning: no systemd user session for a cgroup: the VM's memory and CPU use are not limited");
+        }
+        let place = Place::clean(store, None, notice)?;
+        let mut dirs = place.create(opts.name.as_deref(), kind, &record.image, keep_run_dir())?;
+        record.config.hostname = config::hostname(&dirs.run.id);
+        record.config.validate()?;
+        let console = ConsoleRelay::start(&dirs.run.path)?;
+        let mut disks = vec![RestoreDisk::Host(init), RestoreDisk::Captured];
+        disks.extend(layers.into_iter().map(RestoreDisk::Host));
+        check()?;
+        let vm = vmm.restore(
+            &bundle,
+            &RestoreSpec {
+                disks,
+                console_log: console.fifo.clone(),
+                run_dir: dirs.run.path.clone(),
+                net: spec,
+                chunks: opts.chunks.clone(),
+                scratch_dir: Some(dirs.scratch.path.clone()),
+            },
+        )?;
+        dirs.record_vmm(notice)?;
+        drop(lock);
+        check()?;
+        record.net = net.as_ref().map(record::NetPolicy::of);
+        let session = Session::start(
+            vm,
+            record.config.clone(),
+            streams,
+            SessionOptions {
+                boot_timeout: opts.boot_timeout,
+                stop_timeout: record.config.shutdown_grace_secs,
+                end_timeout: END_TIMEOUT,
+                exec: true,
+                restored: Some(record.protocol),
+                ..SessionOptions::default()
+            },
+        )?;
+        let origin = Origin {
+            store: store.clone(),
+            record,
+            built_init: None,
+        };
+        Ok(Self::assemble(
+            session,
+            console,
+            dirs,
+            None,
+            origin,
+            kind,
+            vm_info.memory_mib,
+            limited,
+            notice,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        session: Session,
+        console: ConsoleRelay,
+        dirs: Dirs,
+        persist: Option<persist::Persisted>,
+        origin: Origin,
+        vmm: VmmKind,
+        memory_mib: u32,
+        limited: bool,
+        notice: &mut dyn FnMut(&str),
+    ) -> Self {
+        let handle = RunHandle {
+            session: session.handle(),
+            origin: Arc::new(origin),
+        };
+        let control = match control::Server::start(&dirs.run.path, handle.clone()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                notice(&format!(
+                    "warning: no control socket ({e}): kiln exec, snapshot and stop cannot reach this run"
+                ));
+                None
+            }
+        };
+        Run {
+            session,
+            console,
+            keep: dirs.info.keep,
+            name: dirs.info.name.clone().unwrap_or_else(|| dirs.run.id.clone()),
+            scratch_dir: dirs.scratch,
+            run_dir: dirs.run,
+            persist,
+            control,
+            handle,
+            vmm,
+            memory_mib,
+            limited,
+        }
+    }
+
+    /// Its name, or its id when it has none.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Waits until the guest's main process runs; false when the run failed before.
+    pub fn wait_running(&mut self) -> bool {
+        self.session.wait_running()
+    }
+
+    /// Controls the run from other threads, snapshots included.
+    pub fn run_handle(&self) -> RunHandle {
+        self.handle.clone()
     }
 
     pub fn handle(&self) -> Handle {
@@ -588,6 +909,9 @@ impl Run {
             run_dir,
             persist,
             keep,
+            control,
+            handle: _,
+            name: _,
             vmm,
             memory_mib,
             limited,
@@ -606,6 +930,8 @@ impl Run {
             ));
         }
         let mut outcome = session.finish();
+        // Its execs have ended with the VM; their clients are told before the socket goes.
+        drop(control);
         outcome.warnings.extend(unrecorded);
         let log = console.log.clone();
         console.finish(Duration::from_secs(2));
@@ -613,7 +939,7 @@ impl Run {
             || outcome.init_failed.is_some()
             || (outcome.exited.is_none() && !outcome.killed);
         let console_tail = if failed { tail(&log, TAIL_LINES) } else { Vec::new() };
-        let kept = keep.then(|| (run_dir.path.clone(), scratch_dir.as_ref().map(|d| d.path.clone())));
+        let kept = keep.then(|| (run_dir.path.clone(), scratch_dir.path.clone()));
         let vmm_logs = vmm_logs(vmm, &run_dir.path);
         release(scratch_dir, run_dir, persist, outcome.vmm_lost);
         Report {
@@ -657,7 +983,7 @@ mod tests {
                 vmm_lost: false,
             },
             console_tail: Vec::new(),
-            kept: kept.then(|| (dir.to_path_buf(), Some(PathBuf::from("/s/scratch/abc")))),
+            kept: kept.then(|| (dir.to_path_buf(), PathBuf::from("/s/scratch/abc"))),
             vmm_logs: vmm_logs(VmmKind::Firecracker, dir),
             memory_mib: 512,
             limited,
@@ -713,6 +1039,7 @@ mod tests {
     #[test]
     fn a_lost_vmm_leaves_its_run_directory_for_the_reaper() {
         let base = tempfile::tempdir().unwrap();
+        let scratch_base = tempfile::tempdir().unwrap();
         let me = rundir::identity(std::process::id()).unwrap();
         let gone = Identity {
             start_time: me.start_time + 1,
@@ -723,9 +1050,11 @@ mod tests {
         let (boot, host) = (rundir::boot_id(), rundir::hostname());
         let make = || {
             let d = RunDir::create(base.path()).unwrap();
-            d.write_info(&RunInfo {
+            let info = RunInfo {
                 version: RUN_INFO_VERSION,
                 id: d.id.clone(),
+                name: None,
+                started: None,
                 boot_id: boot.clone(),
                 hostname: host.clone(),
                 kiln: gone,
@@ -737,18 +1066,22 @@ mod tests {
                 keep: false,
                 scratch_dir: None,
                 persist: None,
-            })
-            .unwrap();
-            d
+            };
+            d.write_info(&info).unwrap();
+            (
+                ScratchDir::create(scratch_base.path(), &ScratchInfo::from(&info)).unwrap(),
+                d,
+            )
         };
-        let ended = make();
-        let path = ended.path.clone();
-        release(None, ended, None, false);
-        assert!(!path.exists());
-        let lost = make();
+        let (scratch, ended) = make();
+        let paths = [ended.path.clone(), scratch.path.clone()];
+        release(scratch, ended, None, false);
+        assert!(paths.iter().all(|p| !p.exists()));
+        let (scratch, lost) = make();
         let (id, path) = (lost.id.clone(), lost.path.clone());
-        release(None, lost, None, true);
-        assert!(path.join("run.json").exists());
+        let kept = scratch.path.clone();
+        release(scratch, lost, None, true);
+        assert!(path.join("run.json").exists() && kept.exists());
         // The next run's reaper finds the VMM and kills it; then the sweep collects
         // the directory.
         assert_eq!(

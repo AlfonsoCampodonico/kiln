@@ -560,7 +560,7 @@ fn launch(shared: &Shared, root: &Root, cgroup: &Cgroup, into: Into, spec: Spec<
         stderr,
         outputs,
         master,
-    } = stdio(spec.tty, spec.stdin, &id, &|| root.pty(), &open)?;
+    } = stdio(spec.tty, spec.stdin, &id, &|| root.pty(), &open, None)?;
     let argv = spec.process.argv();
     let mut cmd = Command::new(argv[0]);
     cmd.args(&argv[1..])

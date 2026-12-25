@@ -1,4 +1,4 @@
-//! Pod mode (protocol version 4): one VM runs all of a pod's containers. `Config` carries
+//! Pod mode (protocol version 5): one VM runs all of a pod's containers. `Config` carries
 //! what they share (hostname, network, scratch disk); each container is a
 //! [`ContainerStart`], and its stdio, signals and exit are an exec's
 //! ([`crate::ExecSignal`], [`crate::ExecExited`], [`crate::port::EXEC`]) under the same id.

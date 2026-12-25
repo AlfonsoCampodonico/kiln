@@ -201,7 +201,7 @@ impl Volume {
                 VolumeKind::Tmpfs { name, .. } => name.is_some(),
                 VolumeKind::Share { .. } => true,
             };
-        if pod { 4 } else { 1 }
+        if pod { crate::POD_VERSION } else { 1 }
     }
 
     pub fn validate(&self) -> Result<()> {

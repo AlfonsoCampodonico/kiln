@@ -2,7 +2,9 @@
 
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::time::Duration;
 
+use rustix::fs::OFlags;
 use rustix::io::Errno;
 use rustix::net::addr::{SocketAddrArg, SocketAddrLen, SocketAddrOpaque};
 use rustix::net::{AddressFamily, Shutdown, SocketFlags, SocketType};
@@ -64,6 +66,29 @@ impl Vsock {
         Ok(Self(fd))
     }
 
+    /// Connects within `timeout`, whatever the host does. The connection then blocks.
+    pub fn connect_timeout(cid: u32, port: u32, timeout: Duration) -> rustix::io::Result<Self> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+        let fd = rustix::net::socket_with(AddressFamily::VSOCK, SocketType::STREAM, flags, None)?;
+        match rustix::net::connect(&fd, &VsockAddr { cid, port }) {
+            Err(Errno::INPROGRESS) => {
+                let timeout = Timespec::try_from(timeout).map_err(|_| Errno::INVAL)?;
+                if poll(&mut [PollFd::new(&fd, PollFlags::OUT)], Some(&timeout))? == 0 {
+                    return Err(Errno::TIMEDOUT);
+                }
+                rustix::net::sockopt::socket_error(&fd)??;
+            }
+            r => r?,
+        }
+        rustix::fs::fcntl_setfl(&fd, OFlags::empty())?;
+        Ok(Self(fd))
+    }
+
+    pub fn set_nonblocking(&self) -> rustix::io::Result<()> {
+        rustix::fs::fcntl_setfl(&self.0, OFlags::NONBLOCK)
+    }
+
     pub fn try_clone(&self) -> rustix::io::Result<Self> {
         rustix::io::fcntl_dupfd_cloexec(&self.0, 0).map(Self)
     }
@@ -112,6 +137,17 @@ pub fn ext4_resize(dir: &OwnedFd, blocks: u64) -> rustix::io::Result<()> {
     // SAFETY: EXT4_IOC_RESIZE_FS reads one `__u64` (the new block count) through
     // its argument, which is what `Setter<_, u64>` passes; it writes nothing back.
     unsafe { ioctl(dir, Setter::<EXT4_IOC_RESIZE_FS, u64>::new(blocks)) }
+}
+
+/// Makes the kernel's random generator take a new key from its pool now, so that what was
+/// just written to `/dev/urandom` decides its output from here on.
+#[allow(unsafe_code)]
+pub fn reseed_crng(urandom: BorrowedFd<'_>) -> rustix::io::Result<()> {
+    use rustix::ioctl::{NoArg, ioctl, opcode};
+    // `_IO('R', 0x07)` from linux/random.h.
+    const RNDRESEEDCRNG: rustix::ioctl::Opcode = opcode::none(b'R', 0x07);
+    // SAFETY: RNDRESEEDCRNG takes no argument, which is what `NoArg` passes.
+    unsafe { ioctl(urandom, NoArg::<RNDRESEEDCRNG>::new()) }
 }
 
 /// `kill(-1, SIGKILL)`: every process but init. A unit test that got here would

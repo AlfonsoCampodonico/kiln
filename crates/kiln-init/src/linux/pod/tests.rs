@@ -391,7 +391,7 @@ fn guest() {
             std::process::exit(1);
         }
     });
-    assert_eq!(PROTOCOL_VERSION, 4);
+    assert_eq!(PROTOCOL_VERSION, 5);
     serve(&config(), events, &rx).unwrap();
     assert_eq!(std::fs::read_dir(FILES).unwrap().count(), 0);
 }

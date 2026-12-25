@@ -13,6 +13,7 @@ use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ use rustix::termios::Winsize;
 use signal_hook::consts::{SIGCHLD, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
+use super::gate::{self, Gate};
 use super::sys::Vsock;
 use super::{Event, host_ok, relay};
 use crate::error::{Context, Failure, Result};
@@ -50,6 +52,9 @@ pub struct Started {
     pub outputs: Vec<JoinHandle<()>>,
     /// The pty master in `tty` mode, for `WindowSize`.
     pub tty: Option<OwnedFd>,
+    /// Parks the output relays for a snapshot; `None` with stdin or a terminal, which
+    /// cannot be suspended.
+    pub gate: Option<Arc<Gate>>,
 }
 
 /// A running exec.
@@ -102,7 +107,19 @@ pub fn start(config: &Config, config_at: Instant, events: Sender<Event>) -> Resu
             ExecStream::Tty => port::TTY,
         })
     };
-    let ends = stdio(config.tty, config.interactive, &identity, &guest_pty, &main)?;
+    let gate = if config.tty.is_some() || config.interactive {
+        None
+    } else {
+        Some(Gate::new()?)
+    };
+    let ends = stdio(
+        config.tty,
+        config.interactive,
+        &identity,
+        &guest_pty,
+        &main,
+        gate.as_ref(),
+    )?;
     // A service running as another user must be able to reopen its stdout and
     // stderr (`/dev/stdout`) as the main process can.
     if config.tty.is_none() && service_ids.iter().any(|id| id.uid != identity.uid) {
@@ -186,6 +203,7 @@ pub fn start(config: &Config, config_at: Instant, events: Sender<Event>) -> Resu
         procs,
         outputs,
         tty: master,
+        gate,
     })
 }
 
@@ -211,7 +229,7 @@ pub fn exec(config: &Config, e: &ExecStart) -> Result<Spawned> {
         stderr,
         outputs,
         master,
-    } = stdio(e.tty, e.stdin, &identity, &guest_pty, &open)?;
+    } = stdio(e.tty, e.stdin, &identity, &guest_pty, &open, None)?;
     let child = (
         stdin.map_or_else(Stdio::null, Stdio::from),
         stdout.into(),
@@ -233,17 +251,19 @@ fn create_workdir<'a>(process: &'a Process, what: &str) -> Result<&'a str> {
 }
 
 /// Sets up stdio for a process on the connections `connect` opens: a pty (`pty` opens
-/// its master) with `tty`, else pipes (stdin a pipe only with `interactive`).
+/// its master) with `tty`, else pipes (stdin a pipe only with `interactive`). With `gate`,
+/// which only the main process has, the output relays can be parked.
 pub(super) fn stdio(
     tty: Option<WindowSize>,
     interactive: bool,
     id: &Identity,
     pty: &dyn Fn() -> Result<OwnedFd>,
     connect: &dyn Fn(ExecStream) -> Result<Vsock>,
+    gate: Option<&Arc<Gate>>,
 ) -> Result<Ends> {
     match tty {
         Some(size) => pty_stdio(size, id, pty()?, connect),
-        None => pipe_stdio(interactive, id, connect),
+        None => pipe_stdio(interactive, id, connect, gate),
     }
 }
 
@@ -418,7 +438,12 @@ pub(super) fn give(fd: impl AsFd, id: &Identity) -> Result<()> {
 }
 
 /// Pipes relayed to ports 1025–1027. Without `interactive`, stdin is `/dev/null`.
-fn pipe_stdio(interactive: bool, id: &Identity, connect: &dyn Fn(ExecStream) -> Result<Vsock>) -> Result<Ends> {
+fn pipe_stdio(
+    interactive: bool,
+    id: &Identity,
+    connect: &dyn Fn(ExecStream) -> Result<Vsock>,
+    gate: Option<&Arc<Gate>>,
+) -> Result<Ends> {
     let stdin = if interactive {
         let (r, w) = pipe()?;
         give(&r, id)?;
@@ -429,10 +454,25 @@ fn pipe_stdio(interactive: bool, id: &Identity, connect: &dyn Fn(ExecStream) -> 
     };
     let mut outputs = Vec::new();
     let mut ends = Vec::new();
-    for (name, stream) in [("stdout", ExecStream::Stdout), ("stderr", ExecStream::Stderr)] {
+    for (name, stream, port) in [
+        ("stdout", ExecStream::Stdout, port::STDOUT),
+        ("stderr", ExecStream::Stderr, port::STDERR),
+    ] {
         let (r, w) = pipe()?;
         give(&w, id)?;
-        outputs.push(relay::spawn(name, r, connect(stream)?, |v: Vsock| v.shutdown_write())?);
+        let to = connect(stream)?;
+        outputs.push(match gate {
+            Some(gate) => {
+                to.set_nonblocking().context("make an output connection nonblocking")?;
+                let again = move || {
+                    let v = Vsock::connect(HOST_CID, port)?;
+                    v.set_nonblocking()?;
+                    Ok(v)
+                };
+                gate::relay(name, gate, r, to, again, Vsock::shutdown_write)?
+            }
+            None => relay::spawn(name, r, to, |v: Vsock| v.shutdown_write())?,
+        });
         ends.push(w);
     }
     let [stdout, stderr] = <[File; 2]>::try_from(ends).expect("two pipes");

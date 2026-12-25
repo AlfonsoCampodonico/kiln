@@ -342,7 +342,7 @@ fn no_nul(name: &'static str, what: &str, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn valid_hostname(h: &str) -> bool {
+pub(crate) fn valid_hostname(h: &str) -> bool {
     (1..=64).contains(&h.len())
         && h.as_bytes()[0].is_ascii_alphanumeric()
         && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
@@ -448,7 +448,7 @@ impl Config {
     /// before version 2 counts as version 1.
     pub fn required_version(&self) -> u32 {
         if self.mode == Mode::Pod {
-            4
+            crate::POD_VERSION
         } else if self.mode == Mode::Build {
             3
         } else if self.services.is_empty() {

@@ -1,4 +1,4 @@
-//! A pod's VM (protocol version 4) on real VMMs: containers that share it, one of them from
+//! A pod's VM (protocol version 5) on real VMMs: containers that share it, one of them from
 //! a share, with a host directory, stats, an OOM kill, and a VM that grows. See
 //! `support/mod.rs` for what it needs.
 #![cfg(target_os = "linux")]
@@ -233,6 +233,8 @@ fn a_pod(backend: vmkit::Backend) {
         handle: session.handle(),
         next: AtomicU32::new(1),
     };
+    // The session's loop, which answers what the handle asks of the VM itself.
+    let session = std::thread::spawn(move || session.finish());
     let empty_dir = || {
         volume(
             "/work",
@@ -292,20 +294,8 @@ fn a_pod(backend: vmkit::Backend) {
         "{u:?}"
     );
     let total = || -> u64 {
-        pod.exec(sidecar.id, "awk '/MemTotal/ {print $2}' /proc/meminfo || true")
-            .parse()
-            .unwrap_or(0)
-    };
-    let total = || match total() {
-        // Without awk in the image.
-        0 => pod
-            .exec(
-                sidecar.id,
-                "while read k v _; do [ $k = MemTotal: ] && echo $v; done < /proc/meminfo; true",
-            )
-            .parse()
-            .unwrap(),
-        n => n,
+        let script = "while read k v _; do [ $k = MemTotal: ] && echo $v; done < /proc/meminfo; true";
+        pod.exec(sidecar.id, script).parse().unwrap()
     };
     let before = total();
     let plugged = pod.handle.plug_memory(256).recv_timeout(END).unwrap();
@@ -341,7 +331,7 @@ fn a_pod(backend: vmkit::Backend) {
     let (code, ..) = sidecar.wait();
     assert_eq!(code, 7);
     pod.handle.shutdown();
-    let o = session.finish();
+    let o = session.join().unwrap();
     assert!(o.violation.is_none(), "{:?}\n{}", o.violation, c.tail());
     assert_eq!(o.exited.map(|e| e.code), Some(0));
 }

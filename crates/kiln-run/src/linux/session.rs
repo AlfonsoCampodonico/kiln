@@ -26,6 +26,13 @@
 //!   Killing the VMM never depends on control I/O, and a VMM that is already gone
 //!   is not an error (D-6).
 //!
+//! For a snapshot ([`Handle::snapshot`], agent sandbox design §3) the main loop suspends the
+//! guest: the listener closes its sockets, the writer sends `Suspend`, and once the guest's
+//! connections have reached EOF the VM is snapshotted and resumed, and the listener binds
+//! its sockets again. The guest then connects anew, as often as it needs until its
+//! `Running` arrives; only the newest control connection counts ([`Link`]). The main loop
+//! does nothing else while the VMM writes the snapshot.
+//!
 //! After the VM ends, the listener accepts what is still in its backlog once, and
 //! the control connection has a fixed bound to reach EOF. When the VMM really
 //! exited, what remains of the output is finite: the output streams are drained
@@ -39,7 +46,7 @@
 //! output would otherwise hold kiln. A stream abandoned with bytes pending is
 //! warned about.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -53,10 +60,10 @@ use std::time::{Duration, Instant};
 use kiln_proto::{
     Config, ContainerStart, ContainerUpdate, EXEC_HEADER, EXIT_INFRA, ExecSignal, ExecStart, ExecStream,
     ExecWindowSize, Exited, FileUpdate, GuestMessage, HostMessage, InitFailed, MAX_EXECS, MAX_FRAME, MAX_POD_PROCESSES,
-    Message as _, Mode, Shutdown, Signal, StatsRequest, Usage, WindowSize, port, read_message, write_message,
+    Message as _, Mode, Resume, Shutdown, Signal, StatsRequest, Usage, WindowSize, port, read_message, write_message,
 };
 use rustix::event::{PollFd, PollFlags, poll};
-use vmkit::{EndReason, Vm, VmEnd};
+use vmkit::{EndReason, SnapshotBundle, Vm, VmEnd};
 
 use crate::error::{Error, Result};
 use crate::escape::{Escape, Key};
@@ -78,6 +85,12 @@ const VM_POLL: Duration = Duration::from_millis(20);
 /// What the guest's readiness deadline for services leaves of the boot timeout,
 /// for its `InitFailed` to reach the host before the boot timeout ends the VM.
 const READY_MARGIN: Duration = Duration::from_secs(2);
+/// How long a guest has to close its connections for a snapshot.
+const SUSPEND_WAIT: Duration = Duration::from_secs(10);
+/// How long the listener has to close or bind its sockets.
+const LISTENER_WAIT: Duration = Duration::from_secs(5);
+/// How many control connections a guest may open to come back from one snapshot.
+const MAX_RECONNECTS: u32 = 64;
 /// The exit code of a VM the user killed (second SIGINT, `Ctrl-]` `k`), as `docker kill`.
 pub const EXIT_KILLED: i32 = 137;
 
@@ -121,6 +134,10 @@ pub struct SessionOptions {
     /// Sent right after `Config`, before any other message: the first generation of
     /// each files volume.
     pub after_config: Vec<HostMessage>,
+    /// The VM is restored from a snapshot, of a guest that spoke this protocol version: it is
+    /// resumed instead of started, and connects with `Reconnect` instead of `Hello`. `Config`
+    /// is then the one its first host sent, but for the hostname, which is the new one.
+    pub restored: Option<u32>,
 }
 
 impl Default for SessionOptions {
@@ -135,6 +152,7 @@ impl Default for SessionOptions {
             reply: None,
             exec: false,
             after_config: Vec::new(),
+            restored: None,
         }
     }
 }
@@ -160,6 +178,7 @@ enum Event {
     Kill,
     /// Set the VM's pluggable memory to this many MiB.
     Plug(u32, Sender<std::result::Result<(), String>>),
+    Snapshot(SnapshotRequest),
 }
 
 /// A growing VM's request, until the guest has the memory.
@@ -169,6 +188,22 @@ struct Plugging {
     done: Sender<std::result::Result<(), String>>,
 }
 
+struct SnapshotRequest {
+    dest: PathBuf,
+    stop: bool,
+    reply: Sender<std::result::Result<Snapshot, String>>,
+}
+
+/// A snapshot that was taken.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    pub bundle: SnapshotBundle,
+    /// The protocol version the guest speaks, for [`SessionOptions::restored`].
+    pub protocol: u32,
+    /// How long the VM stood still.
+    pub paused: Duration,
+}
+
 /// Controls a running session from other threads (signals, the terminal).
 #[derive(Clone)]
 pub struct Handle {
@@ -176,6 +211,7 @@ pub struct Handle {
     out: SyncSender<Out>,
     /// A full queue was reported: one violation, however many sends find it full.
     full: Arc<AtomicBool>,
+    started: Arc<AtomicBool>,
     execs: Arc<Execs>,
     files: Arc<FileBudget>,
 }
@@ -221,6 +257,11 @@ impl FileBudget {
 }
 
 impl Handle {
+    /// The guest's main process has started (it may have ended since).
+    pub fn started(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
     /// SIGINT: the first asks the guest to stop, the second kills the VM.
     pub fn interrupt(&self) {
         let _ = self.events.send(Event::Interrupt);
@@ -351,6 +392,20 @@ impl Handle {
         rx
     }
 
+    /// Snapshots the guest into `dest` (missing or empty) and lets it go on, or with `stop`
+    /// kills it. Waits until that is done; a failure leaves the run as it was, unless the
+    /// guest does not come back, which ends it.
+    pub fn snapshot(&self, dest: &Path, stop: bool) -> std::result::Result<Snapshot, String> {
+        let (reply, answer) = channel();
+        let request = SnapshotRequest {
+            dest: dest.to_path_buf(),
+            stop,
+            reply,
+        };
+        let _ = self.events.send(Event::Snapshot(request));
+        answer.recv().unwrap_or_else(|_| Err("the run has ended".into()))
+    }
+
     /// Any host message (tests).
     #[doc(hidden)]
     pub fn send(&self, msg: HostMessage) {
@@ -413,6 +468,17 @@ pub struct Session {
     handle: Handle,
     wake: OwnedFd,
     listener: Option<JoinHandle<()>>,
+    /// The listener's answers to SUSPEND and RESUME.
+    listening: Receiver<()>,
+    link: Arc<Link>,
+    /// Why this run cannot be snapshotted, whatever the guest does.
+    unsuspendable: Option<&'static str>,
+    /// Snapshots asked for and not yet taken.
+    requests: VecDeque<SnapshotRequest>,
+    /// A snapshot is being taken.
+    snapshotting: bool,
+    /// The listener's sockets are closed, and the guest was not told to come back yet.
+    unheard: bool,
     opts: SessionOptions,
     proto: Protocol,
     stages: Vec<u8>,
@@ -500,6 +566,52 @@ impl Drain {
     }
 }
 
+/// The control connection the guest talks on, across snapshots: shared by the readers of
+/// all of them.
+struct Link {
+    state: Mutex<LinkState>,
+}
+
+struct LinkState {
+    proto: Protocol,
+    /// The newest control connection: messages of older ones no longer count.
+    current: u32,
+    /// Control connections since the guest was suspended (or restored).
+    reconnects: u32,
+}
+
+impl Link {
+    fn new(proto: Protocol) -> Self {
+        Self {
+            state: Mutex::new(LinkState {
+                proto,
+                current: 0,
+                reconnects: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, LinkState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Makes a new control connection the current one. `first` is false when the port has
+    /// had one: allowed only to a guest coming back, a bounded number of times.
+    fn connected(&self, first: bool) -> Option<u32> {
+        let mut s = self.lock();
+        if s.proto.away() {
+            s.reconnects += 1;
+            if s.reconnects > MAX_RECONNECTS {
+                return None;
+            }
+        } else if !first {
+            return None;
+        }
+        s.current += 1;
+        Some(s.current)
+    }
+}
+
 /// The Unix socket path the VMM forwards guest port `p` to.
 fn port_path(base: &Path, p: u32) -> PathBuf {
     PathBuf::from(format!("{}_{p}", base.display()))
@@ -564,7 +676,23 @@ impl Session {
             MAX_EXECS
         }));
         let files = Arc::new(FileBudget::default());
-        let proto = Protocol::new(&config);
+        let proto = match opts.restored {
+            Some(version) => Protocol::resumed(&config, version),
+            None => Protocol::new(&config),
+        };
+        let link = Arc::new(Link::new(proto.clone()));
+        let unsuspendable = if config.mode == Mode::Pod {
+            Some("it runs a pod")
+        } else if config.tty.is_some() {
+            Some("it runs on a terminal (-t)")
+        } else if config.interactive {
+            Some("its stdin is connected (-i)")
+        } else if !config.volumes.is_empty() || config.pod_disk.is_some() {
+            Some("it has volumes")
+        } else {
+            None
+        };
+        let (listening_tx, listening) = channel();
         // Taken before the VM starts, so a guest can never ask for `Config` before it
         // is known; the boot deadline set after `start` is a little later, so services'
         // readiness deadline, derived from this one, always ends first.
@@ -579,20 +707,24 @@ impl Session {
             reply: opts.reply.clone(),
             events: tx.clone(),
             writer: stream_tx,
+            link: link.clone(),
             stdin: streams.stdin,
-            stdout: Some(streams.stdout),
-            stderr: Some(streams.stderr),
+            stdout: Arc::new(Mutex::new(Some(streams.stdout))),
+            stderr: Arc::new(Mutex::new(Some(streams.stderr))),
             escape_keys: opts.escape_keys,
             drain: drain.clone(),
             execs: execs.clone(),
             after_config: opts.after_config.clone(),
             headers: Arc::default(),
         };
-        let listener = spawn("vsock-listener", move || listen(listeners, &wake_r, serve))?;
+        let listener = spawn("vsock-listener", move || {
+            listen(&base, listeners, &wake_r, &listening_tx, serve)
+        })?;
         let handle = Handle {
             events: tx,
             out: out_tx,
             full: Arc::new(AtomicBool::new(false)),
+            started: Arc::new(AtomicBool::new(false)),
             execs,
             files,
         };
@@ -603,6 +735,12 @@ impl Session {
             handle,
             wake,
             listener: Some(listener),
+            listening,
+            link,
+            unsuspendable,
+            requests: VecDeque::new(),
+            snapshotting: false,
+            unheard: false,
             opts,
             proto,
             stages: Vec::new(),
@@ -627,7 +765,10 @@ impl Session {
             plugged: 0,
             plugging: None,
         };
-        s.vm.start()?;
+        match s.opts.restored {
+            Some(_) => s.vm.resume()?,
+            None => s.vm.start()?,
+        }
         s.started = Instant::now();
         // Too far to represent (a huge --boot-timeout): no deadline.
         s.boot_deadline = s.started.checked_add(s.opts.boot_timeout);
@@ -638,9 +779,10 @@ impl Session {
         self.handle.clone()
     }
 
-    /// The guest has started its main process.
+    /// The guest has started its main process, and is connected (it is not while a snapshot is
+    /// taken, or before a restored one is back).
     pub fn running(&self) -> bool {
-        self.proto.running()
+        self.proto.running() && self.proto.linked()
     }
 
     /// The VM has ended.
@@ -665,8 +807,105 @@ impl Session {
 
     /// Waits for `Running`; false if the VM ended (or was killed for a boot timeout) first.
     pub fn wait_running(&mut self) -> bool {
-        self.pump(Duration::from_secs(365 * 24 * 3600), |s| s.proto.running());
-        self.proto.running()
+        self.pump(Duration::from_secs(365 * 24 * 3600), |s| s.running());
+        self.running()
+    }
+
+    /// Takes the snapshot `r` asks for (agent sandbox design §3.1).
+    fn snapshot(&mut self, r: &SnapshotRequest) -> std::result::Result<Snapshot, String> {
+        let refused = |why: &str| format!("the guest cannot be snapshotted: {why}");
+        if let Some(why) = self.unsuspendable {
+            return Err(refused(why));
+        }
+        // The guest may still be coming back from the last one, within its deadline.
+        self.pump(Duration::from_secs(365 * 24 * 3600), |s| {
+            s.proto.terminal() || s.proto.linked() || s.unheard
+        });
+        if self.end.is_some() || self.killed_at.is_some() {
+            return Err("the run has ended".into());
+        }
+        // Its run counts as started from `Running` on, just before it can be suspended.
+        self.pump(SUSPEND_WAIT, |s| !s.proto.settling());
+        // Nothing is asked of the guest before everything that could refuse has been checked.
+        self.proto.clone().suspend().map_err(|e| refused(&e))?;
+        if r.dest.exists() && std::fs::read_dir(&r.dest).map_or(true, |mut d| d.next().is_some()) {
+            return Err(format!("{} exists and is not an empty directory", r.dest.display()));
+        }
+        self.handle.execs.freeze().map_err(|e| refused(&e))?;
+        {
+            // The reader may be ahead of this loop: the guest may just have ended.
+            let mut link = self.link.lock();
+            if let Err(e) = link.proto.suspend() {
+                drop(link);
+                self.handle.execs.thaw();
+                return Err(refused(&e));
+            }
+            link.reconnects = 0;
+        }
+        self.proto.suspend().map_err(|e| refused(&e))?;
+        self.unheard = true;
+        if let Err(e) = self.listener(SUSPEND) {
+            self.violate(e.clone());
+            return Err(e);
+        }
+        self.handle.queue(Out::Msg(HostMessage::Suspend), true);
+        if !self.pump(SUSPEND_WAIT, Self::parked) {
+            // `step` lets the guest come back should it close its connections later.
+            return Err(if self.end.is_some() || self.proto.terminal() {
+                "the guest ended before it was snapshotted".into()
+            } else {
+                format!(
+                    "the guest did not close its connections within {}s (is something not reading its output?)",
+                    SUSPEND_WAIT.as_secs()
+                )
+            });
+        }
+        let start = Instant::now();
+        let taken = self.vm.snapshot(&r.dest);
+        if r.stop && taken.is_ok() {
+            self.user_kill();
+        } else if let Err(e) = self.vm.resume() {
+            self.violate(format!("resuming the VM after a snapshot: {e}"));
+        }
+        let paused = start.elapsed();
+        self.relink();
+        let bundle = taken.map_err(|e| {
+            // It was empty: what a failed snapshot left there is no use to anyone.
+            for entry in std::fs::read_dir(&r.dest).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+            format!("the VMM could not snapshot the guest: {e}")
+        })?;
+        Ok(Snapshot {
+            bundle,
+            protocol: self.proto.version(),
+            paused,
+        })
+    }
+
+    /// The guest has closed every connection, as asked.
+    fn parked(&self) -> bool {
+        self.proto.away() && self.drain.ports().is_empty()
+    }
+
+    /// Lets the suspended guest connect again, within the boot timeout.
+    fn relink(&mut self) {
+        self.unheard = false;
+        if self.end.is_some() || self.killed_at.is_some() {
+            return;
+        }
+        self.boot_deadline = Instant::now().checked_add(self.opts.boot_timeout);
+        if let Err(e) = self.listener(RESUME) {
+            self.violate(e);
+        }
+    }
+
+    /// Has the listener close (SUSPEND) or bind (RESUME) its sockets.
+    fn listener(&mut self, what: u8) -> std::result::Result<(), String> {
+        let _ = rustix::io::write(&self.wake, &[what]);
+        self.listening
+            .recv_timeout(LISTENER_WAIT)
+            .map_err(|_| "the vsock listener does not answer".to_string())
     }
 
     /// Runs to the end of the VM and its output.
@@ -764,14 +1003,28 @@ impl Session {
 
     /// One turn of the main loop: deadlines, the VM's state, at most one event.
     fn step(&mut self, until: Option<Instant>) {
+        if !self.snapshotting {
+            if self.unheard && self.parked() {
+                // Too late for the snapshot that asked, but the guest must not be left alone.
+                self.relink();
+            }
+            if let Some(r) = self.requests.pop_front() {
+                self.snapshotting = true;
+                let result = self.snapshot(&r);
+                self.snapshotting = false;
+                let _ = r.reply.send(result);
+            }
+        }
         let now = Instant::now();
         if self.end.is_none() {
             if self.boot_deadline.is_some_and(|d| now >= d) {
                 self.boot_deadline = None;
-                self.violate(format!(
-                    "boot timeout: the guest was not running {}s after the VM started",
-                    self.opts.boot_timeout.as_secs()
-                ));
+                let bound = self.opts.boot_timeout.as_secs();
+                self.violate(if self.proto.running() {
+                    format!("the guest did not connect again within {bound}s of its snapshot")
+                } else {
+                    format!("boot timeout: the guest was not running {bound}s after the VM started")
+                });
             }
             if self.stop_deadline.is_some_and(|d| now >= d) {
                 self.stop_deadline = None;
@@ -895,7 +1148,8 @@ impl Session {
         match e {
             Event::Guest(msg) => {
                 match self.proto.accept(&msg) {
-                    Ok(Accepted::Hello | Accepted::Recorded) => {}
+                    Ok(Accepted::Hello | Accepted::Recorded | Accepted::Resumed) => {}
+                    Ok(Accepted::Suspended | Accepted::Reconnect) => return,
                     // The reader handles exec messages; they never reach the loop.
                     Ok(Accepted::Ignored | Accepted::Exec) => return,
                     Err(v) => {
@@ -908,8 +1162,10 @@ impl Session {
                     GuestMessage::Hello(_) => self.hello_at = Some(now),
                     GuestMessage::Stage(s) => self.stages.push(s.n),
                     GuestMessage::Running => {
-                        self.running_at = Some(now);
+                        self.running_at.get_or_insert(now);
+                        self.handle.started.store(true, Ordering::SeqCst);
                         self.boot_deadline = None;
+                        self.handle.execs.thaw();
                     }
                     GuestMessage::Exited(_) | GuestMessage::InitFailed(_) => {
                         // The guest has stopped: what remains is the end bound, not
@@ -919,8 +1175,11 @@ impl Session {
                     }
                     GuestMessage::ExecStarted(_) | GuestMessage::ExecExited(_) | GuestMessage::ExecFailed(_) => {}
                     GuestMessage::ContainerUpdated(_) | GuestMessage::Stats(_) => {}
-                    // Refused by the protocol outside build mode.
-                    GuestMessage::StepExited(_) | GuestMessage::StepSealed(_) => {}
+                    // Refused by the protocol outside build mode, or handled above.
+                    GuestMessage::StepExited(_)
+                    | GuestMessage::StepSealed(_)
+                    | GuestMessage::Suspended
+                    | GuestMessage::Reconnect(_) => {}
                 }
             }
             Event::Violation(why) => self.violate(why),
@@ -944,6 +1203,7 @@ impl Session {
             }
             Event::Terminate | Event::Shutdown => self.request_stop(),
             Event::Kill => self.user_kill(),
+            Event::Snapshot(r) => self.requests.push_back(r),
         }
     }
 
@@ -978,7 +1238,7 @@ impl Session {
         // from there, never from earlier than now. Without a boot deadline (one too
         // far to represent), from now.
         let now = Instant::now();
-        let from = if self.proto.running() {
+        let from = if self.running() {
             now
         } else {
             self.boot_deadline.map_or(now, |d| d.max(now))
@@ -1065,6 +1325,9 @@ impl Drop for Session {
 /// What the wake pipe tells the listener: accept the backlog once, or stop.
 const SWEEP: u8 = b's';
 const STOP: u8 = b'x';
+/// Close the sockets, or bind them again; the listener answers each.
+const SUSPEND: u8 = b'p';
+const RESUME: u8 = b'r';
 
 fn stream_name(p: u32) -> &'static str {
     match p {
@@ -1092,6 +1355,9 @@ fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> Result<JoinHandle<()>
     Ok(std::thread::Builder::new().name(name.into()).spawn(f)?)
 }
 
+/// An output's sink, between the connections that use it.
+type Sink = Arc<Mutex<Option<Box<dyn Write + Send>>>>;
+
 /// What the listener hands each first connection.
 struct Serve {
     config: Config,
@@ -1101,9 +1367,11 @@ struct Serve {
     reply: Option<Vec<u8>>,
     events: Sender<Event>,
     writer: Sender<UnixStream>,
+    link: Arc<Link>,
     stdin: Option<Box<dyn Read + Send>>,
-    stdout: Option<Box<dyn Write + Send>>,
-    stderr: Option<Box<dyn Write + Send>>,
+    /// Back in place once a connection is at EOF, for the next one.
+    stdout: Sink,
+    stderr: Sink,
     escape_keys: bool,
     drain: Arc<Drain>,
     execs: Arc<Execs>,
@@ -1115,8 +1383,9 @@ struct Serve {
 /// Accepts on every port until told to stop; a second connection on a port is a
 /// violation. Told to sweep (the VM has ended), it accepts whatever is still in the
 /// listeners' backlogs, recording each connection for the drain before the main
-/// loop can count the drain done. However it stops, the drain no longer waits for it.
-fn listen(listeners: Vec<(u32, UnixListener)>, wake: &OwnedFd, mut serve: Serve) {
+/// loop can count the drain done. Told to suspend, it does the same and then closes its
+/// sockets, so the guest is refused until it is told to resume. However it stops, the drain no longer waits for it.
+fn listen(base: &Path, mut listeners: Vec<(u32, UnixListener)>, wake: &OwnedFd, answer: &Sender<()>, mut serve: Serve) {
     struct Stopped(Arc<Drain>);
     impl Drop for Stopped {
         fn drop(&mut self) {
@@ -1124,6 +1393,7 @@ fn listen(listeners: Vec<(u32, UnixListener)>, wake: &OwnedFd, mut serve: Serve)
         }
     }
     let _stopped = Stopped(serve.drain.clone());
+    let ports: Vec<u32> = listeners.iter().map(|(p, _)| *p).collect();
     let mut seen = BTreeSet::new();
     loop {
         let mut fds: Vec<PollFd<'_>> = listeners
@@ -1150,6 +1420,29 @@ fn listen(listeners: Vec<(u32, UnixListener)>, wake: &OwnedFd, mut serve: Serve)
                         while accept(*p, l, &mut seen, &mut serve) == Accept::Served {}
                     }
                     serve.drain.swept.store(true, Ordering::SeqCst);
+                    continue;
+                }
+                Ok(1) if b == [SUSPEND] => {
+                    for (p, l) in listeners.drain(..) {
+                        while accept(p, &l, &mut seen, &mut serve) == Accept::Served {}
+                        let _ = std::fs::remove_file(port_path(base, p));
+                    }
+                    let _ = answer.send(());
+                    continue;
+                }
+                Ok(1) if b == [RESUME] => {
+                    seen.clear();
+                    match ports
+                        .iter()
+                        .map(|&p| Ok((p, bind(base, p)?)))
+                        .collect::<Result<Vec<_>>>()
+                    {
+                        Ok(l) => listeners = l,
+                        Err(e) => {
+                            let _ = serve.events.send(Event::Violation(format!("vsock listener: {e}")));
+                        }
+                    }
+                    let _ = answer.send(());
                     continue;
                 }
                 Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => continue,
@@ -1187,12 +1480,18 @@ fn accept(p: u32, l: &UnixListener, seen: &mut BTreeSet<u32>, serve: &mut Serve)
             return Accept::Failed;
         }
     };
-    if p != port::EXEC && !seen.insert(p) {
+    let first = p == port::EXEC || seen.insert(p);
+    let connection = if p == port::CONTROL {
+        serve.link.connected(first)
+    } else {
+        first.then_some(0)
+    };
+    let Some(connection) = connection else {
         let _ = serve
             .events
             .send(Event::Violation(format!("a second connection on vsock port {p}")));
         return Accept::Served;
-    }
+    };
     if stream.set_nonblocking(false).is_err() {
         return Accept::Served;
     }
@@ -1204,26 +1503,33 @@ fn accept(p: u32, l: &UnixListener, seen: &mut BTreeSet<u32>, serve: &mut Serve)
         let socket = stream.try_clone().ok();
         serve.drain.ports().insert(p, Open { writing: false, socket });
     }
-    if let Err(e) = serve.dispatch(p, stream) {
+    if let Err(e) = serve.dispatch(p, connection, stream) {
         let _ = serve.events.send(Event::Violation(format!("vsock port {p}: {e}")));
     }
     Accept::Served
 }
 
 impl Serve {
-    fn dispatch(&mut self, p: u32, stream: UnixStream) -> Result<()> {
+    /// `connection` numbers a control connection.
+    fn dispatch(&mut self, p: u32, connection: u32, stream: UnixStream) -> Result<()> {
         let events = self.events.clone();
         let drain = self.drain.clone();
         match p {
             port::CONTROL => {
                 let (config, reply, writer) = (self.config.clone(), self.reply.take(), self.writer.clone());
                 let (execs, after) = (self.execs.clone(), std::mem::take(&mut self.after_config));
-                let deadline = self.boot_deadline;
-                spawn("control-reader", move || {
-                    control(
-                        stream, &config, deadline, reply, after, &events, &writer, &drain, &execs,
-                    )
-                })?;
+                let c = Control {
+                    connection,
+                    config,
+                    boot_deadline: self.boot_deadline,
+                    reply,
+                    after,
+                    events,
+                    writer,
+                    link: self.link.clone(),
+                    execs,
+                };
+                spawn("control-reader", move || c.run(stream, &drain))?;
             }
             port::EXEC => {
                 // A guest may have no more connections waiting to name their stream than
@@ -1242,11 +1548,8 @@ impl Serve {
                 }
             }
             port::STDOUT | port::STDERR | port::TTY => {
-                let sink = if p == port::STDERR {
-                    self.stderr.take()
-                } else {
-                    self.stdout.take()
-                };
+                let home = if p == port::STDERR { &self.stderr } else { &self.stdout }.clone();
+                let sink = home.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if p == port::TTY
                     && let Some(input) = self.stdin.take()
                 {
@@ -1262,7 +1565,7 @@ impl Serve {
                     spawn("tty-in", move || tty_in(input, to, escape, &events))?;
                 }
                 if let Some(sink) = sink {
-                    spawn("output", move || copy_out(stream, sink, p, &drain, &events))?;
+                    spawn("output", move || copy_out(stream, sink, &home, p, &drain, &events))?;
                 }
             }
             _ => {}
@@ -1271,118 +1574,179 @@ impl Serve {
     }
 }
 
-/// Reads guest messages through the state machine; answers the first `Hello`.
-/// Reports the end of the control connection as `Eof`, however it ended.
-#[allow(clippy::too_many_arguments)]
-fn control(
-    stream: UnixStream,
-    config: &Config,
+/// One control connection's reader.
+struct Control {
+    /// Its number ([`Link::connected`]).
+    connection: u32,
+    config: Config,
     boot_deadline: Option<Instant>,
     reply: Option<Vec<u8>>,
     after: Vec<HostMessage>,
-    events: &Sender<Event>,
-    writer: &Sender<UnixStream>,
-    drain: &Drain,
-    execs: &Execs,
-) {
-    read_control(stream, config, boot_deadline, reply, after, events, writer, execs);
-    drain.ports().remove(&port::CONTROL);
-    let _ = events.send(Event::Eof);
+    events: Sender<Event>,
+    writer: Sender<UnixStream>,
+    link: Arc<Link>,
+    execs: Arc<Execs>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn read_control(
-    stream: UnixStream,
-    config: &Config,
-    boot_deadline: Option<Instant>,
-    reply: Option<Vec<u8>>,
-    mut after: Vec<HostMessage>,
-    events: &Sender<Event>,
-    writer: &Sender<UnixStream>,
-    execs: &Execs,
-) {
-    let violation = |why: String| {
-        let _ = events.send(Event::Violation(why));
-    };
-    if let Err(e) =
-        rustix::net::sockopt::set_socket_timeout(&stream, rustix::net::sockopt::Timeout::Send, Some(SEND_TIMEOUT))
-    {
-        // Without it a guest that stops reading could block the writer: refuse the session.
-        return violation(format!("control socket: setting its send timeout: {e}"));
+impl Control {
+    /// Reads guest messages through the state machine; answers the first `Hello`, and
+    /// `Reconnect`. Reports the end of the control connection as `Eof`, however it ended.
+    fn run(self, stream: UnixStream, drain: &Drain) {
+        let (link, events, connection) = (self.link.clone(), self.events.clone(), self.connection);
+        self.read(stream);
+        {
+            let link = link.lock();
+            // A newer connection has the port now.
+            if link.current == connection {
+                drain.ports().remove(&port::CONTROL);
+            }
+        }
+        let _ = events.send(Event::Eof);
     }
-    let (mut reader, mut w) = match stream.try_clone() {
-        Ok(r) => (r, stream),
-        Err(e) => return violation(format!("control socket: {e}")),
-    };
-    let mut proto = Protocol::new(config);
-    loop {
-        let msg = match read_message::<_, GuestMessage>(&mut reader) {
-            Ok(Some(m)) => m,
-            Ok(None) => {
-                let _ = events.send(Event::ControlClosed);
+
+    fn violation(&self, why: String) {
+        let _ = self.events.send(Event::Violation(why));
+    }
+
+    fn read(mut self, stream: UnixStream) {
+        if let Err(e) =
+            rustix::net::sockopt::set_socket_timeout(&stream, rustix::net::sockopt::Timeout::Send, Some(SEND_TIMEOUT))
+        {
+            // Without it a guest that stops reading could block the writer: refuse the session.
+            return self.violation(format!("control socket: setting its send timeout: {e}"));
+        }
+        let (mut reader, mut w) = match stream.try_clone() {
+            Ok(r) => (r, stream),
+            Err(e) => return self.violation(format!("control socket: {e}")),
+        };
+        loop {
+            let read = read_message::<_, GuestMessage>(&mut reader);
+            // Held while the message is passed on, so the main loop sees the messages of two
+            // connections in the order the state machine did.
+            let link = self.link.clone();
+            let mut link = link.lock();
+            if link.current != self.connection {
                 return;
             }
-            Err(e) => return violation(format!("guest protocol error: {e}")),
-        };
-        match proto.accept(&msg) {
-            // After InitFailed: not the main loop's concern.
-            Ok(Accepted::Ignored) => continue,
-            Ok(Accepted::Hello) => {
-                // The main loop learns of Hello before the guest gets Config, so
-                // nothing the guest does next (a terminal's Ctrl-] q, say) can
-                // reach it first and count as before Hello.
-                if events.send(Event::Guest(msg)).is_err() {
+            let msg = match read {
+                Ok(Some(m)) => m,
+                // The guest closes it once it is suspended, and may give up on one it
+                // opened to come back: it opens another.
+                Ok(None) | Err(kiln_proto::ProtoError::Io(_) | kiln_proto::ProtoError::Truncated)
+                    if link.proto.away() =>
+                {
                     return;
                 }
-                let sent = match &reply {
-                    None => {
-                        // Only what the guest's version defines is sent (spec §9.8).
-                        if let Some(why) = version_refusal(proto.version(), config) {
-                            return violation(why);
-                        }
-                        let mut config = config.clone();
-                        if !config.services.is_empty() {
-                            config.ready_timeout_ms = Some(ready_timeout(boot_deadline, Instant::now()));
-                        }
-                        write_message(&mut w, &HostMessage::Config(Box::new(config))).map_err(|e| e.to_string())
-                    }
-                    Some(raw) => w.write_all(raw).map_err(|e| e.to_string()),
-                };
-                if let Err(e) = sent {
-                    return violation(format!("sending Config: {e}"));
+                Ok(None) => {
+                    let _ = self.events.send(Event::ControlClosed);
+                    return;
                 }
-                // The volumes' first files, before anything the writer sends.
-                for m in std::mem::take(&mut after) {
-                    if let Err(e) = write_message(&mut w, &m) {
-                        return violation(format!("sending the volumes' files: {e}"));
+                Err(e) => return self.violation(format!("guest protocol error: {e}")),
+            };
+            let accepted = match link.proto.accept(&msg) {
+                Ok(a) => a,
+                Err(v) => return self.violation(v.0),
+            };
+            let version = link.proto.version();
+            match accepted {
+                // After InitFailed: not the main loop's concern.
+                Accepted::Ignored => continue,
+                Accepted::Exec => {
+                    drop(link);
+                    if let Err(why) = self.execs.guest(&msg) {
+                        return self.violation(why);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let last = matches!(msg, GuestMessage::Exited(_) | GuestMessage::InitFailed(_));
+            // The main loop learns of Hello before the guest gets Config, so nothing the
+            // guest does next (a terminal's Ctrl-] q, say) can reach it first and count as
+            // before Hello.
+            if self.events.send(Event::Guest(msg)).is_err() {
+                return;
+            }
+            drop(link);
+            match accepted {
+                Accepted::Hello => {
+                    if !self.greet(version, &mut w) {
+                        return;
                     }
                 }
+                Accepted::Reconnect => {
+                    // A failure is the connection's: the guest opens another.
+                    let sent = resume(&self.config.hostname)
+                        .and_then(|r| write_message(&mut w, &r).map_err(std::io::Error::other));
+                    if let Err(e) = sent
+                        && e.kind() == ErrorKind::NotFound
+                    {
+                        return self.violation(format!("reading the host's entropy: {e}"));
+                    }
+                }
+                _ => {}
+            }
+            if matches!(accepted, Accepted::Hello | Accepted::Resumed) {
                 match w.try_clone() {
                     Ok(c) => {
-                        let _ = writer.send(c);
+                        let _ = self.writer.send(c);
                     }
-                    Err(e) => return violation(format!("control socket: {e}")),
+                    Err(e) => return self.violation(format!("control socket: {e}")),
                 }
             }
-            Ok(Accepted::Recorded) => {
-                let last = matches!(msg, GuestMessage::Exited(_) | GuestMessage::InitFailed(_));
-                if events.send(Event::Guest(msg)).is_err() {
-                    return;
-                }
-                if last {
-                    // The guest waits for this before it ends the VM, so its final message
-                    // is not lost with it; reading goes on to EOF.
-                    let _ = w.shutdown(std::net::Shutdown::Write);
-                }
+            if last {
+                // The guest waits for this before it ends the VM, so its final message
+                // is not lost with it; reading goes on to EOF.
+                let _ = w.shutdown(std::net::Shutdown::Write);
             }
-            Ok(Accepted::Exec) => {
-                if let Err(why) = execs.guest(&msg) {
-                    return violation(why);
-                }
-            }
-            Err(v) => return violation(v.0),
         }
     }
+
+    /// Answers `Hello`: `Config` and the volumes' first files. False after a violation.
+    fn greet(&mut self, version: u32, w: &mut UnixStream) -> bool {
+        let sent = match &self.reply {
+            None => {
+                // Only what the guest's version defines is sent (spec §9.8).
+                if let Some(why) = version_refusal(version, &self.config) {
+                    self.violation(why);
+                    return false;
+                }
+                let mut config = self.config.clone();
+                if !config.services.is_empty() {
+                    config.ready_timeout_ms = Some(ready_timeout(self.boot_deadline, Instant::now()));
+                }
+                write_message(w, &HostMessage::Config(Box::new(config))).map_err(|e| e.to_string())
+            }
+            Some(raw) => w.write_all(raw).map_err(|e| e.to_string()),
+        };
+        if let Err(e) = sent {
+            self.violation(format!("sending Config: {e}"));
+            return false;
+        }
+        // The volumes' first files, before anything the writer sends.
+        for m in std::mem::take(&mut self.after) {
+            if let Err(e) = write_message(w, &m) {
+                self.violation(format!("sending the volumes' files: {e}"));
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// `Resume` for a guest named `hostname`, with the time and fresh entropy.
+fn resume(hostname: &str) -> std::io::Result<HostMessage> {
+    let mut entropy = vec![0u8; kiln_proto::ENTROPY_BYTES];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut entropy)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok(HostMessage::Resume(Resume {
+        hostname: hostname.into(),
+        unix_secs: now.as_secs(),
+        unix_nanos: now.subsec_nanos(),
+        entropy,
+    }))
 }
 
 /// The guest's deadline for its services to become ready, from `Config`'s
@@ -1398,7 +1762,8 @@ fn ready_timeout(boot_deadline: Option<Instant>, now: Instant) -> u32 {
     }
 }
 
-/// Writes queued host messages once `Config` has gone out.
+/// Writes queued host messages once `Config` has gone out. After `Suspend` the queue waits
+/// for the guest's next connection.
 fn writer(stream: &Receiver<UnixStream>, out: &Receiver<Out>, events: &Sender<Event>, files: &FileBudget) {
     struct Closed<'a>(&'a FileBudget);
     impl Drop for Closed<'_> {
@@ -1408,7 +1773,14 @@ fn writer(stream: &Receiver<UnixStream>, out: &Receiver<Out>, events: &Sender<Ev
     }
     let _closed = Closed(files);
     let Ok(mut s) = stream.recv() else { return };
+    let mut suspended = false;
     for item in out {
+        if std::mem::take(&mut suspended) && !matches!(item, Out::Stop) {
+            match stream.recv() {
+                Ok(next) => s = next,
+                Err(_) => return,
+            }
+        }
         let msg = match &item {
             Out::Stop => return,
             Out::Msg(m) | Out::File(m) => Some(m),
@@ -1429,7 +1801,7 @@ fn writer(stream: &Receiver<UnixStream>, out: &Receiver<Out>, events: &Sender<Ev
             (None, _) => Ok(()),
         };
         match r {
-            Ok(()) => {}
+            Ok(()) => suspended = matches!(item, Out::Msg(HostMessage::Suspend)),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 let _ = events.send(Event::Violation("the guest is not reading its control channel".into()));
                 return;
@@ -1444,7 +1816,14 @@ fn writer(stream: &Receiver<UnixStream>, out: &Receiver<Out>, events: &Sender<Ev
 /// but the guest's output is still read to EOF, so the guest never blocks on it.
 /// Every byte read or written counts as movement for the drain bound, and time in
 /// a write to the sink does not count against it.
-fn copy_out(mut from: UnixStream, mut sink: Box<dyn Write + Send>, p: u32, drain: &Drain, events: &Sender<Event>) {
+fn copy_out(
+    mut from: UnixStream,
+    mut sink: Box<dyn Write + Send>,
+    home: &Mutex<Option<Box<dyn Write + Send>>>,
+    p: u32,
+    drain: &Drain,
+    events: &Sender<Event>,
+) {
     let mut buf = vec![0u8; 64 * 1024];
     let mut ok = true;
     loop {
@@ -1463,6 +1842,8 @@ fn copy_out(mut from: UnixStream, mut sink: Box<dyn Write + Send>, p: u32, drain
             Err(_) => break,
         }
     }
+    // Before the port counts as closed: a guest coming back connects it again.
+    *home.lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
     drain.ports().remove(&p);
     let _ = events.send(Event::Eof);
 }

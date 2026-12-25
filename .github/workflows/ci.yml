@@ -127,7 +127,8 @@ jobs:
     timeout-minutes: 45
     env:
       POTTER_REV: 2466b061ddc4b35a147c3812d0dac4c3f1d0dca5
-      KILN_TEST_BUILD_BASE: public.ecr.aws/docker/library/alpine:3
+      # Docker Hub limits pulls per address, and public.ecr.aws often answers 429 to runners.
+      KILN_TEST_BUILD_BASE: mirror.gcr.io/library/alpine:3
       KILN_TEST_BUILD_RUN: "1"
     steps:
       - uses: actions/checkout@v4
@@ -234,7 +235,7 @@ jobs:
       - name: Pods on Firecracker
         run: &e2e |
           b=/opt/kiln-e2e/bin
-          sudo env PATH="$b:$PATH" CNI_BIN=/opt/kiln-e2e/cni IMAGE=public.ecr.aws/docker/library/busybox:1.37 \
+          sudo env PATH="$b:$PATH" CNI_BIN=/opt/kiln-e2e/cni IMAGE=mirror.gcr.io/library/busybox:1.37 \
             KILN_SHIM=$b/containerd-shim-kiln-v1 KILN_INIT=$b/kiln-init VMKIT_SANDBOX=$b/vmkit-sandbox \
             KILN_KERNEL=/opt/kiln-e2e/vmlinux KILN_USER=kiln KILN_VMM="${KILN_VMM:-firecracker}" scripts/shim-e2e.sh
       - name: Pods on Cloud Hypervisor

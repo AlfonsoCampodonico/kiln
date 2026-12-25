@@ -9,7 +9,7 @@ members = ["crates/*"]
 # which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18), and memory hotplug,
 # which resizes a pod's VM (vmkit PR #22).
 [workspace.dependencies]
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "e02bb0fbbea5f39401ccd7f370c2f5c4062ca785" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "cdd6a0ca29b9cbc0809072f9959b87171d3dec60" }
 
 [workspace.package]
 edition = "2024"

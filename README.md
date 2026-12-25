@@ -182,6 +182,11 @@ How the commands move images between registries, local sources, stores and micro
 | `kiln gc` | Removes blobs and cache entries no tag reaches. Pinned kernels and kiln-init stay, so cached runs keep working offline. Each image's source manifest and config stay too; for images converted with `--base`, so do the source tars of the app half (not the base's), which `kiln rebase` re-derives from, and the base's manifest. |
 | `kiln rebase OLD NEW IMAGE --tag NAME` | Swaps an image's base layers for a patched base without rebuilding, or refuses with the reason. |
 | `kiln run [OPTIONS] IMAGE [CMD...]` | Boots an image in a microVM and runs its command. See [docs/running.md](docs/running.md). |
+| `kiln run -d [--name NAME] IMAGE` | The same in the background; prints the run's name. |
+| `kiln ps`, `exec`, `logs`, `stop` | List live runs, run a command in one, read a background run's output, stop one. |
+| `kiln snapshot create RUN DIR` | Writes a live run's memory and disk to a directory; the run goes on. |
+| `kiln restore DIR\|NAME` | Starts a snapshot's guest where it stood, as a new run. |
+| `kiln fork RUN [-n N]` | Copies a live run; each copy starts where the run stands. See [docs/running.md](docs/running.md#sandboxes-snapshot-restore-and-fork). |
 | `kiln bench LAYOUT` | Measures cold, warm and changed-top-layer conversions of a local OCI layout and prints JSON. |
 
 Global: `--store DIR` (or `$KILN_HOME`) selects the store; the default is `~/.local/share/kiln`. `inspect`, `push` and `run` also find an image by its normalised reference (`kiln inspect php:8.4-cli`) or by digest.

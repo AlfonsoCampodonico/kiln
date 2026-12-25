@@ -3,7 +3,10 @@
 
 mod bench;
 mod build_cmd;
+#[cfg(target_os = "linux")]
+mod detach;
 mod run_cmd;
+mod sandbox_cmd;
 mod snapshot_cmd;
 
 use std::ffi::OsString;
@@ -180,7 +183,7 @@ enum Cmd {
     },
     /// Remove blobs and cache entries no tag reaches.
     Gc,
-    /// Push, pull and inspect VM snapshots (vmkit bundles as chunked OCI artifacts).
+    /// Take, push, pull and inspect VM snapshots (vmkit bundles as chunked OCI artifacts).
     Snapshot {
         #[command(subcommand)]
         cmd: snapshot_cmd::SnapshotCmd,
@@ -188,6 +191,33 @@ enum Cmd {
     /// Boot an image in a microVM and run its command (Linux with KVM; on macOS,
     /// in a Lima VM).
     Run(Box<run_cmd::RunArgs>),
+    /// List this user's live runs on this host.
+    Ps {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a command in a live run's guest, next to its main process; exits with its code.
+    Exec(sandbox_cmd::ExecArgs),
+    /// Print what the command of a background run wrote.
+    Logs {
+        /// Go on until the run ends.
+        #[arg(short, long)]
+        follow: bool,
+        /// The run's name or id.
+        run: String,
+    },
+    /// Ask a run to stop, and wait until it has.
+    Stop {
+        /// Kill it after so many seconds (default: once its own --stop-timeout is over).
+        #[arg(short, long, value_name = "SECS")]
+        time: Option<u64>,
+        /// The run's name or id.
+        run: String,
+    },
+    /// Start a snapshot's guest where it stood, as a new run.
+    Restore(sandbox_cmd::RestoreArgs),
+    /// Copy a live run: each copy starts where the run stands now, in the background.
+    Fork(sandbox_cmd::ForkArgs),
     /// Measure convert performance on a local OCI layout (JSON on stdout).
     Bench {
         path: PathBuf,
@@ -774,7 +804,8 @@ fn run(cli: Cli) -> Result<()> {
             );
         }
         Cmd::Snapshot { cmd } => snapshot_cmd::run(open_store(&cli)?, cmd)?,
-        Cmd::Run(_) => unreachable!("handled in main"),
+        Cmd::Run(_) | Cmd::Exec(_) | Cmd::Restore(_) => unreachable!("handled in main"),
+        Cmd::Ps { .. } | Cmd::Logs { .. } | Cmd::Stop { .. } | Cmd::Fork(_) => on_runs(&cli)?,
         Cmd::Bench {
             path,
             args,
@@ -868,6 +899,49 @@ fn separate_the_command(mut args: Vec<OsString>) -> Vec<OsString> {
     args
 }
 
+/// The commands that end with a guest's exit code.
+#[cfg(target_os = "linux")]
+fn in_guest(cli: &Cli) -> Option<Result<u8>> {
+    Some(match &cli.cmd {
+        Cmd::Run(args) => run_cmd::run(|| open_store(cli), args),
+        Cmd::Restore(args) => sandbox_cmd::restore(|| open_store(cli), args),
+        Cmd::Exec(args) => sandbox_cmd::exec(args),
+        _ => return None,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn in_guest(cli: &Cli) -> Option<Result<u8>> {
+    match &cli.cmd {
+        Cmd::Run(args) => Some(run_cmd::run(|| open_store(cli), args)),
+        Cmd::Restore(_) | Cmd::Exec(_) => Some(Err(needs_linux())),
+        _ => None,
+    }
+}
+
+/// Live runs, snapshots and their copies need Linux with KVM.
+#[cfg(not(target_os = "linux"))]
+fn needs_linux() -> anyhow::Error {
+    anyhow::anyhow!("this command needs Linux with KVM; on macOS, use it in the Lima VM that kiln run explains")
+}
+
+/// The other commands about live runs.
+#[cfg(target_os = "linux")]
+fn on_runs(cli: &Cli) -> Result<()> {
+    match &cli.cmd {
+        Cmd::Ps { json } => sandbox_cmd::ps(*json),
+        Cmd::Logs { follow, run } => sandbox_cmd::logs(run, *follow),
+        Cmd::Stop { time, run } => sandbox_cmd::stop(run, *time),
+        Cmd::Fork(args) => sandbox_cmd::fork(&open_store(cli)?, args),
+        _ => unreachable!("not about live runs"),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn on_runs(_: &Cli) -> Result<()> {
+    Err(needs_linux())
+}
+
 fn main() -> ExitCode {
     // Many-layer images keep a few files open per layer; macOS defaults to 256.
     // Best effort: the hard limit may already be the soft one.
@@ -883,8 +957,9 @@ fn main() -> ExitCode {
         }
         Err(e) => e.exit(),
     };
-    if let Cmd::Run(args) = &cli.cmd {
-        return match run_cmd::run(|| open_store(&cli), args) {
+    // These exit with their command's code, and 125 for kiln's own errors.
+    if let Some(done) = in_guest(&cli) {
+        return match done {
             Ok(code) => ExitCode::from(code),
             Err(e) => {
                 eprintln!("{}", render_error(&e));

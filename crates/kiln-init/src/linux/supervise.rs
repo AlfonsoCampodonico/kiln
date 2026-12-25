@@ -24,11 +24,12 @@
 //! waits for its output to reach EOF and sends `ExecExited`. An exec's exit never
 //! ends the run, and execs are not stopped in turn: they are killed with everything
 //! else once the supervised processes have exited. `FileUpdate`s are written into
-//! their volume.
+//! their volume. `Suspend` holds the loop until the host has resumed the guest
+//! ([`suspend`]); signals wait in the queue.
 
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::OwnedFd;
-use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use kiln_proto::{
@@ -39,7 +40,7 @@ use signal_hook::consts::{SIGCHLD, SIGKILL};
 
 use super::process::{self, Proc, Started, set_window_size};
 use super::volumes::Volumes;
-use super::{Event, send_exec, sys};
+use super::{Event, send_exec, suspend, sys};
 use crate::error::{Failure, Result};
 
 /// A running exec.
@@ -72,8 +73,19 @@ struct Supervisor {
     deadline: Option<Instant>,
 }
 
-pub fn run(config: &Config, started: Started, events: &Receiver<Event>, volumes: &mut Volumes) -> Result<Exited> {
-    let Started { procs, outputs, tty } = started;
+pub fn run(
+    mut config: Config,
+    started: Started,
+    sender: &Sender<Event>,
+    events: &Receiver<Event>,
+    volumes: &mut Volumes,
+) -> Result<Exited> {
+    let Started {
+        procs,
+        outputs,
+        tty,
+        gate,
+    } = started;
     let main = procs.len() - 1;
     let mut s = Supervisor {
         status: vec![None; procs.len()],
@@ -137,7 +149,7 @@ pub fn run(config: &Config, started: Started, events: &Receiver<Event>, volumes:
                     )));
                     continue;
                 }
-                match process::exec(config, &e) {
+                match process::exec(&config, &e) {
                     Ok(x) => {
                         execs.insert(
                             x.pid,
@@ -180,6 +192,20 @@ pub fn run(config: &Config, started: Started, events: &Receiver<Event>, volumes:
             }
             Some(Event::Host(HostMessage::Config(_))) => {
                 return Err(Failure::msg("protocol violation: a second Config"));
+            }
+            // A run that is ending goes on to `Exited`, which the host takes instead.
+            Some(Event::Host(HostMessage::Suspend)) if s.ending.is_some() => {}
+            Some(Event::Host(HostMessage::Suspend)) => {
+                // The host suspends no guest with these: their connections could not follow.
+                let Some(gate) = gate.as_ref().filter(|_| execs.is_empty()) else {
+                    return Err(Failure::msg(
+                        "protocol violation: Suspend with stdin, a terminal or an exec open",
+                    ));
+                };
+                suspend::suspend(&mut config, gate, sender)?;
+            }
+            Some(Event::Host(HostMessage::Resume(_))) => {
+                return Err(Failure::msg("protocol violation: Resume without Reconnect"));
             }
             Some(Event::Host(HostMessage::RunStep(_) | HostMessage::Finish)) => {
                 return Err(Failure::msg("protocol violation: a build message outside build mode"));
@@ -462,12 +488,13 @@ mod tests {
                 procs: vec![main],
                 outputs: Vec::new(),
                 tty: None,
+                gate: None,
             };
             let config = run_config();
             let mut volumes = Volumes::prepare(&config, &[]).unwrap();
             let (events, rx) = std::sync::mpsc::channel();
             events.send(Event::Host(msg)).unwrap();
-            let e = run(&config, started, &rx, &mut volumes).unwrap_err();
+            let e = run(config, started, &events, &rx, &mut volumes).unwrap_err();
             let _ = child.kill();
             let _ = child.wait();
             assert!(

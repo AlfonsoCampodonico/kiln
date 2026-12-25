@@ -1,4 +1,4 @@
-//! Pod mode (protocol version 4): init runs the pod's containers side by side in one VM.
+//! Pod mode (protocol version 5): init runs the pod's containers side by side in one VM.
 //!
 //! Disks: `vda` init, `vdb` scratch, then `Config.layers` image layers, which any
 //! container may use as its root; other containers' layers and the pod's host volumes
@@ -196,6 +196,9 @@ impl Pod {
             }
             HostMessage::FileUpdate(u) => self.file(&u)?,
             HostMessage::Config(_) => return Err(Failure::msg("protocol violation: a second Config")),
+            HostMessage::Suspend | HostMessage::Resume(_) => {
+                return Err(Failure::msg("protocol violation: a suspend message in pod mode"));
+            }
             HostMessage::Signal(_)
             | HostMessage::WindowSize(_)
             | HostMessage::RunStep(_)

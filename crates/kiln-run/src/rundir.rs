@@ -43,6 +43,12 @@ pub struct Identity {
 pub struct RunInfo {
     pub version: u32,
     pub id: String,
+    /// `--name`: unique among this user's live runs ([`crate::runs::claim`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// When the run began, in seconds since the epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started: Option<u64>,
     pub boot_id: String,
     pub hostname: String,
     /// The `kiln` process that owns the run.
@@ -325,6 +331,12 @@ fn random_id() -> Result<String> {
     let mut b = [0u8; 8];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Seconds since the epoch, for [`RunInfo::started`].
+pub fn unix_now() -> Option<u64> {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.ok().map(|d| d.as_secs())
 }
 
 /// This boot's id (Linux), or empty where there is none.
@@ -726,7 +738,7 @@ fn remove_scratch(path: &Path, id: &str, uid: u32) -> bool {
 const MAX_RUN_JSON: u64 = 64 * 1024;
 
 /// `run.json`'s bytes, unless it is missing, a symlink, not a regular file or too big.
-fn read_run_json(path: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_run_json(path: &Path) -> Option<Vec<u8>> {
     let mut o = OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
@@ -751,6 +763,8 @@ mod tests {
         RunInfo {
             version: 1,
             id: id.into(),
+            name: None,
+            started: None,
             boot_id: boot.into(),
             hostname: host.into(),
             kiln: Identity { pid, start_time: 1 },
