@@ -22,7 +22,7 @@ use crate::error::{Error, Result};
 use crate::options::VmmKind;
 
 #[cfg(target_os = "linux")]
-pub use crate::linux::{BuildVm, END_TIMEOUT, max_devices};
+pub use crate::linux::{BuildVm, END_TIMEOUT, WarmVm, max_devices};
 
 /// The devices every build VM has: init layer, scratch, output disk, vsock. A VM
 /// with `network` has a NIC too.
@@ -69,6 +69,99 @@ pub struct BuildSpec {
     /// at most this (copied-up parent directories included); otherwise the
     /// guest's times are kept.
     pub source_date_epoch: Option<u64>,
+}
+
+/// A build VM to boot before its build is known (`WarmVm`, a VMM that can swap a
+/// running VM's disks only: Firecracker). It has room for `layer_slots` layer disks
+/// and `cache_slots` cache disks, and a NIC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmSpec {
+    pub vmm: VmmKind,
+    pub kernel: PathBuf,
+    pub init: PathBuf,
+    pub layer_slots: usize,
+    pub cache_slots: usize,
+    /// The size of the cache disks to come.
+    pub cache_disk_bytes: u64,
+    /// The output disk the caller created, as in [`BuildSpec`].
+    pub output: PathBuf,
+    pub output_size: u64,
+    pub memory_mib: u32,
+    pub cpus: u8,
+    pub scratch_bytes: u64,
+    /// For the boot, and again for the build's start.
+    pub boot_timeout: Duration,
+}
+
+/// What a warm VM is given: the parts of a [`BuildSpec`] that belong to one build. The
+/// files must be on the filesystem of the store the VM was booted with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmBuild {
+    pub layers: Vec<PathBuf>,
+    pub root: usize,
+    pub cache_disks: Vec<(PathBuf, String)>,
+    pub network: bool,
+    pub source_date_epoch: Option<u64>,
+}
+
+impl WarmSpec {
+    /// The VM as it boots: every slot holds a placeholder, `layer` or one of `caches`.
+    pub fn boot_spec(&self, layer: &std::path::Path, caches: &[PathBuf]) -> BuildSpec {
+        BuildSpec {
+            vmm: self.vmm,
+            kernel: self.kernel.clone(),
+            init: self.init.clone(),
+            layers: vec![layer.to_path_buf(); self.layer_slots],
+            root: 0,
+            cache_disks: caches
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.clone(), format!("/unused/{i}")))
+                .collect(),
+            output: self.output.clone(),
+            output_size: self.output_size,
+            network: true,
+            memory_mib: self.memory_mib,
+            cpus: self.cpus,
+            scratch_bytes: self.scratch_bytes,
+            boot_timeout: self.boot_timeout,
+            source_date_epoch: None,
+        }
+    }
+}
+
+impl BuildSpec {
+    /// This warm VM's spec once it has `build`: the layer slots left over keep their
+    /// placeholder, so that the cache disks keep their index.
+    pub fn with(&self, build: &WarmBuild) -> Result<BuildSpec> {
+        for (what, wanted, slots) in [
+            ("layer", build.layers.len(), self.layers.len()),
+            ("cache", build.cache_disks.len(), self.cache_disks.len()),
+        ] {
+            if wanted > slots {
+                return Err(Error::refused(format!(
+                    "{wanted} {what} disks, and the warm VM has room for {slots}"
+                )));
+            }
+        }
+        if build.root > build.layers.len() {
+            return Err(Error::refused(format!(
+                "root {} of {} layers",
+                build.root,
+                build.layers.len()
+            )));
+        }
+        let mut layers = build.layers.clone();
+        layers.extend_from_slice(&self.layers[build.layers.len()..]);
+        Ok(BuildSpec {
+            layers,
+            root: build.root,
+            cache_disks: build.cache_disks.clone(),
+            network: build.network,
+            source_date_epoch: build.source_date_epoch,
+            ..self.clone()
+        })
+    }
 }
 
 /// A secret's value; never printed.
@@ -369,6 +462,11 @@ impl BuildProtocol {
         }
     }
 
+    /// The guest has said `Hello` and waits for its `Config`.
+    pub fn greeted(&self) -> bool {
+        self.hello
+    }
+
     pub fn running(&self) -> bool {
         self.running
     }
@@ -536,6 +634,46 @@ mod tests {
             .check(17)
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_warm_vm_keeps_every_disk_in_its_place() {
+        let warm = WarmSpec {
+            vmm: VmmKind::Firecracker,
+            kernel: "/k".into(),
+            init: "/i".into(),
+            layer_slots: 5,
+            cache_slots: 2,
+            cache_disk_bytes: 1 << 30,
+            output: "/out".into(),
+            output_size: 1 << 30,
+            memory_mib: 512,
+            cpus: 1,
+            scratch_bytes: 1 << 30,
+            boot_timeout: Duration::from_secs(30),
+        };
+        let boot = warm.boot_spec("/slot".as_ref(), &["/c0".into(), "/c1".into()]);
+        boot.check(17).unwrap();
+        let build = WarmBuild {
+            layers: vec!["/l0".into(), "/l1".into(), "/l2".into()],
+            root: 2,
+            cache_disks: vec![("/cache".into(), "/root/.cache".into())],
+            network: true,
+            source_date_epoch: Some(0),
+        };
+        let s = boot.with(&build).unwrap();
+        s.check(17).unwrap();
+        s.config(ExitMethod::Reboot).validate().unwrap();
+        let m = s.proto_step(&step(), &BTreeSet::new(), 0).unwrap();
+        assert_eq!(m.lowers_added, [5], "as in a VM booted for the build");
+        assert_eq!(m.mounts[0].disk, 8, "after all five layer slots");
+        let many = WarmBuild {
+            layers: vec!["/l".into(); 6],
+            ..build.clone()
+        };
+        assert!(boot.with(&many).is_err());
+        let root = WarmBuild { root: 4, ..build };
+        assert!(boot.with(&root).is_err(), "a placeholder is no root layer");
     }
 
     #[test]

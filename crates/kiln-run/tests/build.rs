@@ -13,8 +13,10 @@ use std::time::{Duration, Instant};
 use kiln_erofs::testtar::{Opts, TarBuilder};
 use kiln_erofs::{Image, LayerWriter, Limits};
 use kiln_proto::{Command, StepSealed};
-use kiln_run::build::{BuildSpec, Exit, KILL_WAIT, RunStep, STEP_GRACE, Secret, StepOutcome, Stream};
-use kiln_run::{BuildVm, VmmKind};
+use kiln_run::build::{
+    BuildSpec, Exit, KILL_WAIT, RunStep, STEP_GRACE, Secret, StepOutcome, Stream, WarmBuild, WarmSpec,
+};
+use kiln_run::{BuildVm, VmmKind, WarmVm};
 use kiln_store::Store;
 use support::{Case, fixtures};
 use vmkit::Backend;
@@ -565,6 +567,106 @@ fn a_version_2_guest_is_refused_build_mode(backend: Backend) {
     assert!(err.contains("build mode needs") && err.contains("version 3"), "{err}");
 }
 
+/// `spec` as a warm VM with slots to spare, and as the build it gets later.
+fn warm(spec: &BuildSpec) -> (WarmSpec, WarmBuild) {
+    let warm = WarmSpec {
+        vmm: spec.vmm,
+        kernel: spec.kernel.clone(),
+        init: spec.init.clone(),
+        layer_slots: 6,
+        cache_slots: 3,
+        cache_disk_bytes: 128 << 20,
+        output: spec.output.clone(),
+        output_size: spec.output_size,
+        memory_mib: spec.memory_mib,
+        cpus: spec.cpus,
+        scratch_bytes: spec.scratch_bytes,
+        boot_timeout: spec.boot_timeout,
+    };
+    let build = WarmBuild {
+        layers: spec.layers.clone(),
+        root: spec.root,
+        cache_disks: spec.cache_disks.clone(),
+        network: spec.network,
+        source_date_epoch: spec.source_date_epoch,
+    };
+    (warm, build)
+}
+
+/// A VM that booted before its disks were known runs a build as one booted for it: its root, a
+/// layer stacked later, a cache disk (the caller's own file, not a copy), a secret, the diffs.
+fn a_warm_vm_takes_a_build_it_did_not_boot_with(backend: Backend) {
+    let Some(c) = Case::new(backend) else { return };
+    let f = fixtures();
+    let spec = spec(&c, backend, vec![f.base[0].clone(), f.stack[3].clone()], 1);
+    let (warm, build) = warm(&spec);
+    if backend == Backend::CloudHypervisor {
+        let err = WarmVm::boot(&store(), &warm).err().expect("no swapping").to_string();
+        assert!(err.contains("not supported"), "{err}");
+        return;
+    }
+    let started = Instant::now();
+    let mut vm = WarmVm::boot(&store(), &warm).expect("boot the warm VM");
+    let booted = started.elapsed();
+    assert!(vm.alive());
+    let started = Instant::now();
+    let mut vm = vm.start(&build).expect("give it its build");
+    let given = started.elapsed();
+
+    let mut s1 = sh(
+        1,
+        "set -e; echo a > /a; echo cached > /root/.cache/c; cat /run/secrets/t; ls /sys/class/net",
+    );
+    s1.mounts = vec!["/root/.cache".into()];
+    s1.secrets = vec![("/run/secrets/t".into(), Secret(SECRET.to_vec()))];
+    let (o1, out1, err1) = run(&mut vm, s1);
+    assert_eq!(o1.exit, Exit::Code(0), "{out1}\n{err1}");
+    assert!(out1.starts_with(std::str::from_utf8(SECRET).unwrap()), "{out1}");
+    let mut s2 = sh(2, "set -e; cat /layers/03 /root/.cache/c /a; rm /a");
+    s2.lowers_added = vec![1];
+    s2.mounts = vec!["/root/.cache".into()];
+    let (o2, out2, err2) = run(&mut vm, s2);
+    assert_eq!(o2.exit, Exit::Code(0), "{out2}\n{err2}");
+    assert_eq!(out2, "3\ncached\na\n");
+    vm.finish().expect("the guest ends the VM");
+    let (seal1, seal2) = (o1.sealed.expect("sealed"), o2.sealed.expect("sealed"));
+    let d1 = read_diff(&spec.output, &seal1, 0);
+    let d2 = read_diff(&spec.output, &seal2, seal1.offset + seal1.len);
+    assert_eq!(diff_paths(&d1), ["/a", "/root"]);
+    assert_eq!(diff_paths(&d2), ["/.wh.a", "/root"]);
+
+    // The cache disk outlives the VM, for a VM that boots with it.
+    let started = Instant::now();
+    let mut vm = BuildVm::start(&store(), spec.clone()).expect("boot a second VM");
+    eprintln!(
+        "{backend:?}: warm VM boot {} ms, then its build's start {} ms; a cold start {} ms",
+        booted.as_millis(),
+        given.as_millis(),
+        started.elapsed().as_millis()
+    );
+    let mut s = sh(1, "cat /root/.cache/c");
+    s.mounts = vec!["/root/.cache".into()];
+    assert_eq!(run(&mut vm, s).1, "cached\n");
+}
+
+/// A build that does not fit is refused, and a warm VM nobody used leaves nothing behind.
+fn a_warm_vm_refuses_what_does_not_fit_and_cleans_up(backend: Backend) {
+    if backend == Backend::CloudHypervisor {
+        return;
+    }
+    let Some(c) = Case::new(backend) else { return };
+    let spec = spec(&c, backend, vec![fixtures().base[0].clone(); 7], 1);
+    let own = Store::open(c.dir.path().join("store")).unwrap();
+    let left = |d: &str| std::fs::read_dir(own.root().join(d)).map_or(0, |d| d.count());
+    let (warm, build) = warm(&spec);
+    let vm = WarmVm::boot(&own, &warm).expect("boot the warm VM");
+    assert_eq!(left("scratch"), 1);
+    let err = vm.start(&build).err().expect("7 layers in 6 slots").to_string();
+    assert!(err.contains("room for 6"), "{err}");
+    drop(WarmVm::boot(&own, &warm).expect("boot another"));
+    assert_eq!((left("scratch"), left("tmp")), (0, 0));
+}
+
 /// The VMM's identity, from the run directory's `run.json`.
 fn vmm_of(vm: &BuildVm) -> kiln_run::rundir::Identity {
     let json = std::fs::read(vm.run_dir().expect("a run directory").join("run.json")).expect("read run.json");
@@ -751,4 +853,6 @@ boot_tests!(
     a_step_past_its_timeout_is_killed,
     a_seal_outside_the_disk_is_refused_by_kiln,
     egress_follows_each_step,
+    a_warm_vm_takes_a_build_it_did_not_boot_with,
+    a_warm_vm_refuses_what_does_not_fit_and_cleans_up,
 );

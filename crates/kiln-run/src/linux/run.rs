@@ -117,6 +117,7 @@ pub fn vm_spec(
         vsock: Some(VsockSpec { guest_cid: GUEST_CID }),
         net,
         tap: None,
+        swap_dir: None,
         console_log: console_log.to_path_buf(),
         run_dir: run_dir.to_path_buf(),
     }

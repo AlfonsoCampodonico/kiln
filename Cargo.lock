@@ -3184,7 +3184,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vmkit"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4#ca9bf0993d5ed7c9fda86f43acb95dc5813a7af4"
+source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e#c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e"
 dependencies = [
  "libc",
  "rustix 1.1.5",

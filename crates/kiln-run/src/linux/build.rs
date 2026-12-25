@@ -40,7 +40,10 @@ use vmkit::{Disk, EgressGate, EndReason, NetSpec, Vm, VmSpec, VsockSpec};
 use super::console::ConsoleRelay;
 use super::run::{CMDLINE, backend, exit_method, vmm_identity};
 use super::session::bind;
-use crate::build::{BuildEvent, BuildProtocol, BuildSpec, Exit, KILL_WAIT, RunStep, STEP_GRACE, StepOutcome, Stream};
+use crate::build::{
+    BuildEvent, BuildProtocol, BuildSpec, Exit, KILL_WAIT, RunStep, STEP_GRACE, StepOutcome, Stream, WarmBuild,
+    WarmSpec,
+};
 use crate::console::{TAIL_LINES, tail};
 use crate::error::{Error, Result};
 use crate::rundir::{self, RUN_INFO_VERSION, RunDir, RunInfo, ScratchDir, ScratchInfo};
@@ -69,6 +72,10 @@ enum Event {
     Eof(Stream),
 }
 
+/// The size of the file behind a layer slot no build has filled: sparse, and larger than any
+/// layer, so that a guest that has not yet noticed the swap never finds its disk too small.
+const LAYER_SLOT_BYTES: u64 = 256 << 30;
+
 /// A running build VM.
 pub struct BuildVm {
     spec: BuildSpec,
@@ -86,6 +93,7 @@ pub struct BuildVm {
     gate: EgressGate,
     /// Why the VM is unusable, once it is.
     dead: Option<String>,
+    exit_method: kiln_proto::ExitMethod,
     /// The VMM is known to have exited (a `wait_timeout` returned its end).
     /// `dead` alone does not say: a killed VMM can outlive [`KILL_WAIT`].
     vm_ended: bool,
@@ -123,6 +131,14 @@ impl BuildVm {
     /// Creates the run's directories, the init layer and the scratch disk,
     /// boots the VM and waits for the guest to be ready (`Running`).
     pub fn start(store: &Store, spec: BuildSpec) -> Result<Self> {
+        let mut b = Self::launch(store, spec, false)?;
+        b.wait_for("boot", BuildProtocol::running)?;
+        Ok(b)
+    }
+
+    /// Starts the VM. With `warm`, its disks can be swapped, and the guest is left waiting for
+    /// its `Config`.
+    fn launch(store: &Store, spec: BuildSpec, warm: bool) -> Result<Self> {
         let vmm = backend(spec.vmm).discover()?;
         spec.check(vmm.capabilities().available_devices())?;
         let len = std::fs::metadata(&spec.output)
@@ -171,6 +187,12 @@ impl BuildVm {
         let scratch = scratch_dir.path.join("scratch.img");
         kiln_image::scratch::create_scratch(&scratch, spec.scratch_bytes)?;
 
+        // On the store's filesystem, as the disks to come are: they are hard-linked into it.
+        let swap_dir = warm.then(|| scratch_dir.path.join("swap"));
+        if let Some(dir) = &swap_dir {
+            std::fs::create_dir(dir)?;
+        }
+
         let console = ConsoleRelay::start(&run_dir.path)?;
         let mut disks = vec![
             Disk {
@@ -207,11 +229,14 @@ impl BuildVm {
             // IPv4 only, vmkit's restricted egress; each step turns it on or off.
             net: spec.network.then(NetSpec::default),
             tap: None,
+            swap_dir,
             console_log: console.fifo.clone(),
             run_dir: run_dir.path.clone(),
         };
-        let config = spec.config(exit_method(vmm.as_ref()));
+        let exit_method = exit_method(vmm.as_ref());
+        let config = spec.config(exit_method);
         config.validate()?;
+        let config = (!warm).then_some(config);
         let mut vm = vmm.create(&vm_spec)?;
         // Boot closed: no step has asked for the network yet.
         let spec_network = spec.network;
@@ -245,7 +270,8 @@ impl BuildVm {
             let _ = listener.join();
             return Err(e.into());
         }
-        let mut b = BuildVm {
+        Ok(BuildVm {
+            exit_method,
             spec,
             vm,
             events,
@@ -267,24 +293,34 @@ impl BuildVm {
             readers: Vec::new(),
             scratch_dir: Some(scratch_dir),
             run_dir: Some(run_dir),
-        };
-        let deadline = after(Instant::now(), b.spec.boot_timeout);
-        while !b.proto.running() {
+        })
+    }
+
+    /// Waits, at most the boot timeout, until the guest is where `done` says.
+    fn wait_for(&mut self, what: &str, done: fn(&BuildProtocol) -> bool) -> Result<()> {
+        let deadline = after(Instant::now(), self.spec.boot_timeout);
+        while !done(&self.proto) {
             if Instant::now() >= deadline {
-                b.kill(format!(
+                self.kill(format!(
                     "boot timeout: the guest was not ready {}s after the VM started",
-                    b.spec.boot_timeout.as_secs()
+                    self.spec.boot_timeout.as_secs()
                 ));
             }
-            if let Some(why) = &b.dead {
-                return Err(Error::refused(format!(
-                    "the build VM failed to boot: {why}{}",
-                    b.console_tail()
-                )));
-            }
-            b.turn(deadline, &mut |_, _| {});
+            self.alive(what)?;
+            self.turn(deadline, &mut |_, _| {});
         }
-        Ok(b)
+        // A guest that failed right after it got there.
+        self.alive(what)
+    }
+
+    fn alive(&self, what: &str) -> Result<()> {
+        match &self.dead {
+            Some(why) => Err(Error::refused(format!(
+                "the build VM failed to {what}: {why}{}",
+                self.console_tail()
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// The output disk, for the caller to read each step's diff from.
@@ -613,6 +649,60 @@ impl StepState {
     }
 }
 
+/// A build VM that has booted and waits for its build: the guest has said `Hello` and gets its
+/// `Config` from [`WarmVm::start`]. Until then no file of any build is in the VM. It serves one
+/// build; dropping it ends the VM.
+pub struct WarmVm {
+    vm: BuildVm,
+}
+
+impl WarmVm {
+    /// Boots the VM and waits for its `Hello`. `store` gives the filesystem the build's disks
+    /// must be on.
+    pub fn boot(store: &Store, warm: &WarmSpec) -> Result<Self> {
+        let slots = tempfile::Builder::new().prefix("warm-").tempdir_in(store.tmp_dir())?;
+        let slot = |name: String, size: u64| -> Result<std::path::PathBuf> {
+            let path = slots.path().join(name);
+            std::fs::File::create_new(&path)?.set_len(size)?;
+            Ok(path)
+        };
+        let layer = slot("layer".into(), LAYER_SLOT_BYTES)?;
+        let caches = (0..warm.cache_slots)
+            .map(|i| slot(format!("cache-{i}"), warm.cache_disk_bytes))
+            .collect::<Result<Vec<_>>>()?;
+        let mut vm = BuildVm::launch(store, warm.boot_spec(&layer, &caches), true)?;
+        vm.wait_for("boot", BuildProtocol::greeted)?;
+        // The VMM holds the placeholders open; their names are not needed again.
+        Ok(Self { vm })
+    }
+
+    /// Whether the VM is still there. Never blocks for longer than a tick.
+    pub fn alive(&mut self) -> bool {
+        self.vm.turn(Instant::now(), &mut |_, _| {});
+        self.vm.dead.is_none()
+    }
+
+    /// Gives the VM its disks and its `Config`, and waits for the guest to be ready. On an
+    /// error the VM is gone.
+    pub fn start(self, build: &WarmBuild) -> Result<BuildVm> {
+        let mut b = self.vm;
+        let spec = b.spec.with(build)?;
+        let first_cache = b.spec.layers.len();
+        spec.check(b.vm.capabilities().available_devices())?;
+        let config = spec.config(b.exit_method);
+        config.validate()?;
+        let disks =
+            (build.layers.iter().enumerate()).chain((first_cache..).zip(build.cache_disks.iter().map(|(p, _)| p)));
+        for (i, path) in disks {
+            b.vm.swap_disk(BuildSpec::layer_disk(i) as usize, path)?;
+        }
+        b.spec = spec;
+        b.send(HostMessage::Config(Box::new(config)));
+        b.wait_for("start its build", BuildProtocol::running)?;
+        Ok(b)
+    }
+}
+
 impl Drop for BuildVm {
     fn drop(&mut self) {
         // The directories go only once the VMM is known gone: `dead` is set
@@ -660,11 +750,12 @@ fn join_draining<T>(handle: JoinHandle<()>, events: &Receiver<T>) {
 }
 
 /// Accepts on the control, stdout and stderr ports until woken. The control
-/// port is served once; stream connections go to `run_step`, which decides.
+/// port is served once; stream connections go to `run_step`, which decides. Without a
+/// `config`, it comes later, as the first message of `out`.
 fn listen(
     listeners: Vec<(u32, UnixListener)>,
     wake: &OwnedFd,
-    config: Config,
+    config: Option<Config>,
     tx: &SyncSender<Event>,
     out: Receiver<HostMessage>,
 ) {
@@ -719,7 +810,7 @@ fn listen(
             let (config, ctx) = (config.clone(), tx.clone());
             let spawned = std::thread::Builder::new()
                 .name("build-control".into())
-                .spawn(move || read_control(stream, &config, &ctx, out));
+                .spawn(move || read_control(stream, config.as_ref(), &ctx, out));
             if let Err(e) = spawned {
                 let _ = tx.send(Event::Violation(format!("spawn the control reader: {e}")));
             }
@@ -727,9 +818,9 @@ fn listen(
     }
 }
 
-/// Reads guest messages; answers a version 3 `Hello` with `Config` and then
-/// starts the writer. The main loop checks the order ([`BuildProtocol`]).
-fn read_control(stream: UnixStream, config: &Config, tx: &SyncSender<Event>, out: Receiver<HostMessage>) {
+/// Reads guest messages; answers a version 3 `Hello` with `Config` (a warm VM's comes from
+/// the writer's queue) and then starts the writer. The main loop checks the order ([`BuildProtocol`]).
+fn read_control(stream: UnixStream, config: Option<&Config>, tx: &SyncSender<Event>, out: Receiver<HostMessage>) {
     let violation = |why: String| {
         let _ = tx.send(Event::Violation(why));
     };
@@ -768,11 +859,13 @@ fn read_control(stream: UnixStream, config: &Config, tx: &SyncSender<Event>, out
             let _ = reader.shutdown(std::net::Shutdown::Write);
         }
         if hello && let Some((mut w, out)) = writer.take() {
-            if let Some(why) = crate::protocol::version_refusal(version, config) {
-                return violation(why);
-            }
-            if let Err(e) = write_message(&mut w, &HostMessage::Config(Box::new(config.clone()))) {
-                return violation(format!("sending Config: {e}"));
+            if let Some(config) = config {
+                if let Some(why) = crate::protocol::version_refusal(version, config) {
+                    return violation(why);
+                }
+                if let Err(e) = write_message(&mut w, &HostMessage::Config(Box::new(config.clone()))) {
+                    return violation(format!("sending Config: {e}"));
+                }
             }
             let tx = tx.clone();
             let _ = std::thread::Builder::new()
