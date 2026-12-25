@@ -365,6 +365,10 @@ fn guest() {
     erofs(Path::new("/kiln/layers/0"), &image);
     std::fs::write("/kiln/layers/0/etc/which", "disk").unwrap();
 
+    // On a host with cgroup v2 alone the hierarchy is there already, and it can't be mounted
+    // on itself.
+    mount("tmpfs", super::super::cgroup::ROOT, "tmpfs", MountFlags::empty(), None).unwrap();
+
     let (events, rx) = channel();
     let reader = events.clone();
     let mut from_host = super::super::CONTROL
