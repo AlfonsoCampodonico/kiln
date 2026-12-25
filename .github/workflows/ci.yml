@@ -202,14 +202,6 @@ jobs:
         with:
           path: out/vmlinux-*-x86_64
           key: ${{ steps.kernel.outputs.cache-primary-key }}
-      - name: Root tests of the file server and of kiln-init's pod mode
-        shell: bash
-        run: |
-          for t in "-p kiln-share --tests" "-p kiln-init --tests"; do
-            # shellcheck disable=SC2086
-            cargo test $t --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
-          done | while read -r bin; do sudo "$bin" --test-threads=1 </dev/null; done
       - name: containerd, crictl, the CNI plugins and mkfs.erofs
         run: |
           mkdir "$RUNNER_TEMP/dl" && cd "$RUNNER_TEMP/dl"
@@ -250,6 +242,15 @@ jobs:
         env:
           KILN_VMM: cloud-hypervisor
         run: *e2e
+      - name: Root tests of the file server and of kiln-init's pod mode
+        if: success() || failure()
+        shell: bash
+        run: |
+          for t in "-p kiln-share --tests" "-p kiln-init --tests"; do
+            # shellcheck disable=SC2086
+            cargo test $t --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable'
+          done | while read -r bin; do sudo "$bin" --test-threads=1 </dev/null; done
       - name: The logs
         if: failure() || cancelled()
         run: |

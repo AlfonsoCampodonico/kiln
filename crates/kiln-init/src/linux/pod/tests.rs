@@ -307,7 +307,8 @@ fn a_pods_containers_run_side_by_side() {
     let dir = tempfile::tempdir().unwrap();
     // Made here, as the namespaces the test runs in are gone when it ends.
     let made = std::fs::create_dir("/kiln").is_ok();
-    // A cgroup of the test's own is the guest's root one.
+    // A cgroup of the test's own is the guest's root one. What runs is in one below it: a
+    // cgroup with processes of its own, other than the real root, can't pass controllers on.
     let mounts = std::fs::read_to_string("/proc/mounts").unwrap();
     let cgroup2 = mounts
         .lines()
@@ -315,20 +316,15 @@ fn a_pods_containers_run_side_by_side() {
         .find(|f| f[2] == "cgroup2")
         .expect("a cgroup2 mount");
     let cgroup = Path::new(cgroup2[1]).join(format!("kiln-init-test-{}", std::process::id()));
-    std::fs::create_dir(&cgroup).unwrap();
+    std::fs::create_dir_all(cgroup.join("init")).unwrap();
     let status = Command::new("/bin/sh")
-        .args(["-c", "echo 0 > \"$0/cgroup.procs\" && exec unshare \"$@\""])
-        .arg(&cgroup)
         .args([
-            "--mount",
-            "--pid",
-            "--fork",
-            "--net",
-            "--uts",
-            "--ipc",
-            "--cgroup",
-            "--mount-proc",
+            "-c",
+            "echo 0 > \"$0/cgroup.procs\" && exec unshare --cgroup /bin/sh -c \
+             'echo 0 > \"$0/init/cgroup.procs\" && exec unshare \"$@\"' \"$0\" \"$@\"",
         ])
+        .arg(&cgroup)
+        .args(["--mount", "--pid", "--fork", "--net", "--uts", "--ipc", "--mount-proc"])
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", "linux::pod::tests::a_pods_containers_run_side_by_side"])
         .args(["--nocapture", "--test-threads=1"])
