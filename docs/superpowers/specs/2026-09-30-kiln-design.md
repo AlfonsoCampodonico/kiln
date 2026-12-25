@@ -1,7 +1,7 @@
 # kiln — Design Spec
 
-**Date:** 2026-09-30 (rev 2.17: 2026-11-21)
-**Status:** Draft rev 2.17, awaiting review
+**Date:** 2026-09-30 (rev 2.18: 2026-12-25)
+**Status:** Draft rev 2.18, awaiting review
 **Scope:** `kiln` (OCI image / Dockerfile → bootable microVM image builder) and the v1 scope of `vmkit` (shared VMM crate)
 **Related:**
 - `../../../../ROADMAP.md`: the three-repo roadmap (`vmkit`, `kiln`, `potter`).
@@ -132,6 +132,11 @@
   - §9.8, step failures: a step whose own spec or image makes its setup impossible (the target of a cache, a secret or an `/etc` file, or the fixed `/proc`, `/sys` or `/dev` target, that cannot be resolved or created in its root, as its image or a layer it adds can make any of them a file or a symlink; or the child's own setup) ends with `StepExited` code 125 and the reason on its stderr, and the VM goes on, as a working directory that cannot be made does. A failure of init's own work (creating a filesystem: cloning or hardening `/proc`, sysfs, devpts, a tmpfs; mounting or growing a cache disk; moving a mount; the overlay, the output disk, a seal) and a protocol violation still end the VM.
   - §9.8, the host's checks: besides shape and id, kiln refuses a `StepSealed` that is empty, not aligned to 4096, not starting exactly where the previous seal ended, overflowing or ending past the output disk; the caller's own checks (reading the range, zeros after the tar's end, hashing) are still required. A secret's target may not end in `/`. `BuildVm::finish()` is `Ok` only for a VMM that exited with code 0 and no signal (or a guest reset), and is an error when the VM was already dead (a timed-out step ends it), was killed by the host, ended some other way, or the guest sent `InitFailed` after `Finish`.
   - §9.6, §9.7, the final message: the host shuts down its writing side of the control connection once it has read `Exited` or `InitFailed` (run and build mode), and init waits for that close, for at most 2 s (under the host's 10 s end bound), before it ends the VM. A guest's vsock write only queues the bytes, so a VM that ended right after its final message could lose it (seen as `InitFailed` missing under parallel load on Firecracker). The close guarantees the final message on the control port only; output-stream bytes may still sit in the VMM's per-connection buffers when the VM ends, as before (no regression). No version gate: an older host costs the guest the 2 s, an older guest ignores the close.
+- **rev 2.18 (2026-12-25):** `kiln build` is implemented (§6; M3c's build item). `docs/building.md` is the user's guide and holds potter's contract. What the implementation settled:
+  - Availability is checked, not only presence on `PATH`: BuildKit and buildx must answer, and potter needs Linux, `/dev/kvm` and the host's platform. `auto` says why it passes over an installed builder, and never tries another once one has started.
+  - potter writes the image into `$KILN_HOME` and reports its digest in `--progress json`; kiln adds the pinned kernel and init layers, which potter's images lack. `--executor ns` is the user's explicit choice.
+  - `kiln gc` removes directories under `tmp/` too: an interrupted build leaves its OCI layout there.
+
 ---
 
 ## 1. Goals
@@ -390,7 +395,7 @@ $KILN_HOME/
   2. **BuildKit:** `buildctl` if `BUILDKIT_HOST` is set, else `docker buildx build --output type=oci,tar=false,dest=<tmp>`. The OCI layout is then converted (§6.1–§6.5).
   3. **Podman or Buildah:** `podman build` or `buildah build`, exported as an OCI layout and converted. Rootless and daemonless.
 - **No backend:** `kiln build` fails with the list of backends to install.
-- **potter's contract** (arguments kiln passes, the output form, and how `--platform` maps onto potter, which builds only for the host's architecture) is designed in M3c. potter writes its images into `$KILN_HOME` (potter spec §4) and can also emit an OCI layout (`--output oci-layout=DIR`, potter spec §11).
+- **potter's contract** (the arguments kiln passes, the output form and the exit codes) is in `docs/building.md`. potter writes its images into `$KILN_HOME` (potter spec §4) and builds only for the host's platform, so any other `--platform` passes over it.
 - **Docker driver check:** for BuildKit through buildx, `kiln` checks the selected buildx driver first. The `docker` driver without the containerd image store can't export OCI. In that case `kiln` fails with the exact command to create a `docker-container` builder; it never creates one implicitly.
 - **Cross-platform builds** need binfmt/QEMU on the BuildKit host. This is documented, and `kiln` detects the failure from the `exec format error` signature.
 
@@ -930,7 +935,7 @@ One parametrised suite runs against both backends, using a test guest (the kerne
 | **M3a: guest** | `kiln` | `kiln-proto` (protocol version 1), `kiln-init`, the ext4 template, the init layer (§6.5), the guest side of §9, the boot suite on both VMMs, and the control protocol in `docs/format.md`. | Yes | Done (PR #5) |
 | **M3b: run** (planned as **M3b-1**, the runtime and CLI, and **M3b-2**, pinned artifacts, `--persist`, `--net` and Lima) | `kiln` | `kiln run` (§9.7): the host runtime, its CLI flags, host signal handling and console tails; kernel and init layers in images with their pins and run-time verification (§6.5, §8.1); the Lima template (§10). | Yes | Planned (M3b-1: `docs/superpowers/plans/2026-10-06-m3b1-run.md`; M3b-2: `docs/superpowers/plans/2026-10-07-m3b2-artifacts-persist-net.md`) |
 | **M3d: services** | `kiln` | kiln-proto and `kiln-init` `services` (§9.8), as a protocol version bump. Needed by potter P2 (PHP web images). | Yes | Done, in review on branch `m3d-services` (`docs/superpowers/plans/2026-10-11-m3d-services.md`) |
-| **M3c: build** | `kiln` | `kiln build` backend dispatch: potter, BuildKit, Podman or Buildah (§6). The end-to-end matrix (§11.4), the kernel and init swap tests (§11.5), the release pipeline and the docs (§15). | Yes | Planned |
+| **M3c: build** | `kiln` | `kiln build` backend dispatch: potter, BuildKit, Podman or Buildah (§6). The end-to-end matrix (§11.4), the kernel and init swap tests (§11.5), the release pipeline and the docs (§15). | Yes | `kiln build` and the kiln-init release done; the full matrix planned |
 | **M3e: build mode** | `kiln` | kiln-proto `Config.mode = Build`, the build-mode messages and `kiln-init` build mode (§9.8), as a protocol version bump. Lands with potter P4 (the VM executor). | Yes | Planned (rev 2.16) |
 | **M4: `kiln-shim`** (slip) | `kiln` | The containerd shim, in the phases of the shim spec (§8 there): **S0** a KVM node-group spike, nested C8i against metal, with kiln's bench and end-to-end matrix (after M3b); **S1** kiln-proto exec, `Stats`, `OomKill` and `FileUpdate` (§9.8; after M3a); **S2** media type alignment with containerd 2.3's erofs snapshotter, plus a test (§5.1; after M1); **S3** `kiln-shim`: lifecycle, networking, logs, exec, stats, projected volumes (after S1, S2 and M3b); **S4** resize, verity, init containers (after S3; uses the vmkit hotplug capabilities in §4.1). The shim spec's S5, a platform canary, is a rollout step, not kiln work. **Follow-up to M3d:** `kiln-shim` passes no services, as it cannot see the image's `dev.kiln.services` label; it reads the image config through containerd's image service and either passes the services or refuses the pod (§9.8). | Yes | Planned |
 | **sagger** (agent sandbox) | `kiln`, `vmkit` | Snapshot, restore and fork of `kiln run` guests: `kiln-init` reconnects after restore, on `vmkit`'s snapshot and restore. | Yes | Needs a spec |

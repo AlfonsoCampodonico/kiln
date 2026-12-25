@@ -19,6 +19,7 @@ pub mod types;
 
 pub use convert::{
     BaseImage, Boot, BootLayers, ConvertOptions, Converted, LayerReport, LayerSource, StoredLayers, convert_image,
+    fetch_boot_layers, with_boot_layers,
 };
 pub use error::{ImageError, Result};
 pub use import::{ImportReport, import_image, import_untagged};

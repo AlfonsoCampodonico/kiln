@@ -11,6 +11,7 @@ kiln's tests come in tiers. The default tier runs anywhere and needs no network;
 | Registries | `KILN_TEST_REGISTRIES=localhost:5000,localhost:5001 cargo test -p kiln-image --test registries` | Real registries (CI uses `registry:3` and zot) | Convert, push and pull against real registry implementations |
 | Pinned kernel and kiln-init | `KILN_TEST_NETWORK=1 cargo test -p kiln --test cli pinned_boot_layers_are_fetched_from_the_registry` | Internet | The pinned kernel and kiln-init are fetched from ghcr.io by digest |
 | Docker Hub | `KILN_TEST_DOCKERHUB=1 cargo test --release -p kiln-image --test dockerhub` | Internet, optionally Docker Hub credentials | Converting real Docker Hub images (nightly in `.github/workflows/dockerhub.yml`) |
+| Builders | `KILN_TEST_BUILDERS=buildkit,podman,buildah,potter cargo test -p kiln --test build real_builders` | The builders it names, and access to `KILN_TEST_BUILD_BASE` (default `docker.io/library/alpine:3`); `potter-ns` is potter without KVM. `KILN_TEST_BUILD_RUN=1` also boots each image, which needs what `kiln run` needs | `kiln build` with real builders gives the same files (the default tier uses stand-ins for them) |
 | Boot | `scripts/boot-tests.sh <kernel>` (below) | Linux with KVM, the VMMs, vmkit's sandbox helper | Real guests on both VMMs |
 
 Two CI checks guard reproducibility:

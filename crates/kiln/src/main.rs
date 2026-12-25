@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 mod bench;
+mod build_cmd;
 #[cfg(target_os = "linux")]
 mod detach;
 mod run_cmd;
@@ -60,6 +61,10 @@ enum BootChoice {
     None,
 }
 
+/// What `--boot-layers none` costs.
+const PROVISIONAL_NOTE: &str = "note: --boot-layers none: a provisional image without kernel or kiln-init layers; \
+     `kiln run` needs --kernel PATH --allow-custom-kernel for it (kiln-init comes from the pin, or --init)";
+
 impl ConvertArgs {
     fn options(&self) -> ConvertOptions {
         let mut o = ConvertOptions {
@@ -117,6 +122,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Build a Dockerfile into a kiln image, with potter, BuildKit, Podman or
+    /// Buildah: the first that can build here, or the one --builder names.
+    Build(Box<build_cmd::BuildArgs>),
     /// Pull a kiln image from a registry, verifying every blob.
     Pull {
         #[arg(value_name = "REF")]
@@ -497,11 +505,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
             };
             if args.boot_layers == BootChoice::None {
-                eprintln!(
-                    "note: --boot-layers none: a provisional image without kernel or kiln-init layers; \
-                     `kiln run` needs --kernel PATH --allow-custom-kernel for it (kiln-init comes from the pin, \
-                     or --init)"
-                );
+                eprintln!("{PROVISIONAL_NOTE}");
             } else {
                 for c in &out.images {
                     if let Some(note) = boot_note(c) {
@@ -547,6 +551,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             println!("{} → {}", clean_line(&tag), out.digest);
         }
+        Cmd::Build(args) => build_cmd::build(|| open_store(&cli), args)?,
         Cmd::Pull { reference, tag, json } => {
             let store = open_store(&cli)?;
             let (r, client) = registry(reference)?;
@@ -966,7 +971,10 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", render_error(&e));
-            ExitCode::FAILURE
+            match e.is::<build_cmd::Interrupted>() {
+                true => ExitCode::from(build_cmd::EXIT_INTERRUPTED),
+                false => ExitCode::FAILURE,
+            }
         }
     }
 }

@@ -20,7 +20,7 @@ kiln is at milestone M3b. kiln itself has no releases yet; build it from source.
 | Pinned kernel | vmkit's `base` 6.18.54 for arm64 and amd64, added by `kiln convert` |
 | Pinned kiln-init | 0.1.0 for arm64 and amd64, fetched by digest |
 | A containerd shim (`containerd-shim-kiln-v1`, RuntimeClass `kiln`) | v1: one container VM per pod at a time on the pod IP, logs, exit codes and stop; no exec or volumes yet ([kubernetes.md](docs/kubernetes.md)) |
-| `kiln build`, services in kiln-init | Designed in the [spec](docs/superpowers/specs/2026-09-30-kiln-design.md), not implemented |
+| `kiln build` | Builds a Dockerfile with potter, BuildKit, Podman or Buildah ([building.md](docs/building.md)) |
 
 ## Quick start
 
@@ -40,6 +40,12 @@ kiln convert --platform linux/arm64 --tag php:8.4-cli php.tar
 
 kiln ls
 kiln gc
+```
+
+Or build a Dockerfile, with whichever of [potter](https://github.com/AlfonsoCampodonico/potter), BuildKit, Podman or Buildah is installed (see [docs/building.md](docs/building.md)):
+
+```bash
+kiln build -t app:1 .
 ```
 
 Run one (Linux with KVM, Firecracker and vmkit's `vmkit-sandbox` helper installed; see [docs/running.md](docs/running.md)).
@@ -248,6 +254,7 @@ tools/oracle/       Go helper wrapping containerd's layer applier, for the oracl
 - [docs/README.md](docs/README.md): index of everything under `docs/`.
 - [docs/format.md](docs/format.md): the normative image format, erofs profile, guest and control protocol.
 - [docs/running.md](docs/running.md): `kiln run`, networking, persistent disks, what boots, the Lima VM.
+- [docs/building.md](docs/building.md): `kiln build`, choosing a builder, and the contract with potter.
 - [docs/registries.md](docs/registries.md): registry access, credentials and address rules.
 - [docs/testing.md](docs/testing.md): test tiers, building kiln-init, the boot suite.
 - [docs/superpowers/specs/2026-09-30-kiln-design.md](docs/superpowers/specs/2026-09-30-kiln-design.md): the design, including the threat model and planned milestones.

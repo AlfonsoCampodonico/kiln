@@ -148,8 +148,11 @@ impl Store {
                 report.blobs_removed += 1;
             }
         }
+        // Directories too: an interrupted `kiln build` leaves its OCI layout. Every
+        // writer holds the shared lock, so nothing here is in use.
         for entry in fs::read_dir(self.tmp_dir())? {
-            let _ = fs::remove_file(entry?.path());
+            let path = entry?.path();
+            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir_all(&path));
         }
         Ok(report)
     }
@@ -158,6 +161,17 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clears_what_interrupted_writers_left_in_tmp() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path()).unwrap();
+        fs::write(s.tmp_dir().join("blob-x"), b"half").unwrap();
+        fs::create_dir_all(s.tmp_dir().join("build-x/oci/blobs")).unwrap();
+        fs::write(s.tmp_dir().join("build-x/oci/blobs/b"), b"b").unwrap();
+        s.gc().unwrap();
+        assert_eq!(fs::read_dir(s.tmp_dir()).unwrap().count(), 0);
+    }
 
     #[test]
     fn keeps_the_reachable_chain_and_removes_the_rest() {

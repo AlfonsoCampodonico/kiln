@@ -7,6 +7,7 @@
 ## Guides
 
 - [running.md](running.md): `kiln run`. A sequence diagram of one run, signals and exit codes, flags, networking and egress policy, persistent disks, which kernel and init boot, run state on disk, the Lima VM on macOS, and known limitations.
+- [building.md](building.md): `kiln build`. How a builder is chosen, what each needs, platforms, secrets, and the command line and exit codes agreed with potter.
 - [kubernetes.md](kubernetes.md): running pods in kiln VMs with the containerd shim (`containerd-shim-kiln-v1`). What works and what does not yet, node requirements, containerd and RuntimeClass configuration, a crictl walkthrough and the end-to-end script.
 - [registries.md](registries.md): how kiln talks to registries. Caching of requests, credentials from Docker's config, https and address rules.
 - [testing.md](testing.md): the test tiers and what each needs, building `kiln-init`, the boot suite on real VMs, and benchmarks.

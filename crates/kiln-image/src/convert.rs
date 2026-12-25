@@ -17,7 +17,8 @@ use crate::boundary;
 use crate::ctx::{ctx_hash, parents_entry, parse_parents};
 use crate::decompress::{Budget, Tripped, layer_limit, open_bounded};
 use crate::error::{ImageError, Result};
-use crate::load::{KilnManifest, Loaded};
+use crate::load::{KilnManifest, Loaded, load};
+use crate::pipeline::write_index;
 use crate::types::*;
 
 /// Conversion settings (spec §6.4, §7.6).
@@ -601,37 +602,18 @@ pub fn convert_image(
             (layers, squashed, Some(record))
         }
     };
-    // The kernel, then the init layer (spec §5.1), each fetched by its pinned digest.
     let boot = opts.boot.for_arch(&platform.architecture);
-    let (kernel_pin, init_pin) = boot
-        .as_ref()
-        .map_or((None, None), |b| (b.kernel.as_ref(), b.init.as_ref()));
-    let mut boot_layers = Vec::new();
-    // The fetcher (the Docker config's location) only when there is something to
-    // fetch: a provisional convert never builds one.
-    if boot.is_some() {
-        let fetcher = RegistryFetcher::from_env();
-        if let Some(pin) = kernel_pin {
-            let kernel = artifacts::ensure(store, pin, &fetcher)?;
-            boot_layers.push(Descriptor::new(KILN_KERNEL, kernel.clone(), store.blob_size(&kernel)?));
-        }
-        if let Some(pin) = init_pin {
-            let init_bin = artifacts::ensure(store, pin, &fetcher)?;
-            let init = artifacts::init_layer_blob(store, &init_bin)?;
-            boot_layers.push(Descriptor::new(KILN_INIT, init.clone(), store.blob_size(&init)?));
-        }
-    }
+    let BootParts {
+        layers: boot_layers,
+        kernel,
+        init,
+    } = boot_parts(store, boot.as_ref())?;
     let config = KilnConfig {
         schema_version: schema_version_for(&services),
         architecture: platform.architecture.clone(),
         process: Process::from_oci(img.config.config.as_ref()),
-        kernel: kernel_pin.map(|p| KernelRef {
-            profile: p.name.to_string(),
-            version: p.version.to_string(),
-        }),
-        init: init_pin.map(|p| InitRef {
-            version: p.version.to_string(),
-        }),
+        kernel,
+        init,
         source: SourceRef {
             manifest_digest: img.manifest_digest.clone(),
             reference: reference.map(str::to_string),
@@ -657,6 +639,82 @@ pub fn convert_image(
         base: config.base,
         boot,
     })
+}
+
+/// What `boot` puts in an image: its layers, and their names in the config.
+#[derive(Default)]
+struct BootParts {
+    layers: Vec<Descriptor>,
+    kernel: Option<KernelRef>,
+    init: Option<InitRef>,
+}
+
+/// The kernel, then the init layer (spec §5.1), each fetched by its pinned digest.
+fn boot_parts(store: &Store, boot: Option<&Boot>) -> Result<BootParts> {
+    let mut parts = BootParts::default();
+    // The fetcher (the Docker config's location) only when there is something to
+    // fetch: a provisional convert never builds one.
+    let Some(boot) = boot else { return Ok(parts) };
+    let fetcher = RegistryFetcher::from_env();
+    if let Some(pin) = &boot.kernel {
+        let kernel = artifacts::ensure(store, pin, &fetcher)?;
+        let size = store.blob_size(&kernel)?;
+        parts.layers.push(Descriptor::new(KILN_KERNEL, kernel, size));
+        parts.kernel = Some(KernelRef {
+            profile: pin.name.to_string(),
+            version: pin.version.to_string(),
+        });
+    }
+    if let Some(pin) = &boot.init {
+        let init_bin = artifacts::ensure(store, pin, &fetcher)?;
+        let init = artifacts::init_layer_blob(store, &init_bin)?;
+        let size = store.blob_size(&init)?;
+        parts.layers.push(Descriptor::new(KILN_INIT, init, size));
+        parts.init = Some(InitRef {
+            version: pin.version.to_string(),
+        });
+    }
+    Ok(parts)
+}
+
+/// Puts what `boot` names for `arch` into the store, so that a later use of it
+/// needs no network. The caller holds the store's shared lock.
+pub fn fetch_boot_layers(store: &Store, boot: &BootLayers, arch: &str) -> Result<()> {
+    boot_parts(store, boot.for_arch(arch).as_ref()).map(drop)
+}
+
+/// The image `digest` with the boot layers `boot` names instead of its own, for
+/// one another tool wrote without them (potter's; spec §6): the same image when
+/// it already has them, or when `boot` names none for its architecture.
+/// The caller holds the store's shared lock.
+pub fn with_boot_layers(store: &Store, digest: &Digest, boot: &BootLayers) -> Result<Digest> {
+    let loaded = load(store, digest)?;
+    let mut entries = Vec::new();
+    for (platform, m) in loaded.entries {
+        let Some(boot) = boot.for_arch(&m.config.architecture) else {
+            let size = store.blob_size(&m.digest)?;
+            entries.push((platform, m.digest, size));
+            continue;
+        };
+        let parts = boot_parts(store, Some(&boot))?;
+        let config = canonical_json(&KilnConfig {
+            kernel: parts.kernel,
+            init: parts.init,
+            ..m.config
+        });
+        let app = m.manifest.layers.into_iter();
+        let app = app.filter(|l| l.media_type != KILN_KERNEL && l.media_type != KILN_INIT);
+        let manifest = canonical_json(&ImageManifest {
+            config: Descriptor::new(KILN_CONFIG, store.put_bytes(&config)?, config.len() as u64),
+            layers: parts.layers.into_iter().chain(app).collect(),
+            ..m.manifest
+        });
+        entries.push((platform, store.put_bytes(&manifest)?, manifest.len() as u64));
+    }
+    match entries.as_slice() {
+        [(_, one, _)] if !loaded.is_index => Ok(one.clone()),
+        _ => write_index(store, entries),
+    }
 }
 
 /// How many app layers may sit above a base of `base` layers: what `max_layers`
