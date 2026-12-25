@@ -146,7 +146,7 @@ fn gc_keeps_pinned_artifacts_and_their_init_layers() {
 mod convert {
     use super::*;
     use kiln_image::types::{KILN_INIT, KILN_KERNEL, KILN_LAYER};
-    use kiln_image::{Boot, BootLayers, ConvertOptions, LocalRequest, convert_local, load};
+    use kiln_image::{Boot, BootLayers, ConvertOptions, LocalRequest, convert_local, load, with_boot_layers};
     use kiln_oci::Platform;
     use kiln_oci::testlayout::{LayoutBuilder, TestLayer};
 
@@ -214,6 +214,32 @@ mod convert {
         let k = m.config.kernel.as_ref().unwrap();
         assert_eq!((k.profile.as_str(), k.version.as_str()), ("base", "6.18.54"));
         assert_eq!(m.config.init.as_ref().unwrap().version, "0.0.0-test");
+    }
+
+    /// Added later, boot layers give the image converting with them gives; adding
+    /// them again, or adding none, changes nothing.
+    #[test]
+    fn boot_layers_added_afterwards_give_the_same_image() {
+        let reg = TestRegistry::start(Config::default());
+        let (kernel, init) = (b"a kernel Image".to_vec(), b"\x7fELF kiln-init".to_vec());
+        reg.put_blob(&kernel);
+        reg.put_blob(&init);
+        let mut kpin = pin(&reg, &kernel);
+        (kpin.kind, kpin.name, kpin.version) = (ArtifactKind::Kernel, "base", "6.18.54");
+        let boot = BootLayers::Explicit(Boot {
+            kernel: Some(kpin),
+            init: Some(pin(&reg, &init)),
+        });
+        let src = tempfile::tempdir().unwrap();
+        let path = layout(src.path());
+        let home = tempfile::tempdir().unwrap();
+        let store = Store::open(home.path()).unwrap();
+        let bare = convert(&store, &path, BootLayers::Provisional).digest;
+        let booted = convert(&store, &path, boot.clone()).digest;
+        assert_ne!(bare, booted);
+        assert_eq!(with_boot_layers(&store, &bare, &boot).unwrap(), booted);
+        assert_eq!(with_boot_layers(&store, &booted, &boot).unwrap(), booted);
+        assert_eq!(with_boot_layers(&store, &bare, &BootLayers::Provisional).unwrap(), bare);
     }
 
     /// A kernel is pinned before any kiln-init is released: the image gets the
