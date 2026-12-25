@@ -127,7 +127,8 @@ jobs:
     timeout-minutes: 45
     env:
       POTTER_REV: 2466b061ddc4b35a147c3812d0dac4c3f1d0dca5
-      KILN_TEST_BUILD_BASE: public.ecr.aws/docker/library/alpine:3
+      # Docker Hub limits pulls per address, and public.ecr.aws often answers 429 to runners.
+      KILN_TEST_BUILD_BASE: mirror.gcr.io/library/alpine:3
       KILN_TEST_BUILD_RUN: "1"
     steps:
       - uses: actions/checkout@v4
