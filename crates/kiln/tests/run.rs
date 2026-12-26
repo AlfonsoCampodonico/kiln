@@ -1647,6 +1647,10 @@ fn background_runs_are_driven_by_name(vmm: &'static str) {
     let o = b.kiln(&["exec", &name, "/missing"]);
     assert_eq!(code(&o), 125, "{}", text(&o.stderr));
 
+    // It failed alone: the run goes on.
+    assert_eq!(b.sh(&name, "echo there"), "there\n");
+    assert_eq!(b.live(), std::slice::from_ref(&name));
+
     // The name is taken while the run lives.
     let o = f.output(&["-d", "--name", &name, "busybox", "--", "true"]);
     assert_eq!(code(&o), 125);

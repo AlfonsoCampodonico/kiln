@@ -95,14 +95,67 @@ impl Entry {
         }
     }
 
+    /// The streams it has yet to connect.
+    fn missing(&self) -> BTreeSet<ExecStream> {
+        [
+            ExecStream::Stdin,
+            ExecStream::Stdout,
+            ExecStream::Stderr,
+            ExecStream::Tty,
+        ]
+        .into_iter()
+        .filter(|s| self.expects(*s) && !self.connected.contains(s))
+        .collect()
+    }
+
     fn send(&self, id: u32, e: ExecEvent) {
         let _ = self.report.send((id, e));
     }
 }
 
+/// How many ended execs' late streams are remembered: a guest may also end one without ever
+/// connecting them.
+const MAX_LATE: usize = 64;
+
+#[derive(Default)]
+struct Table {
+    live: BTreeMap<u32, Entry>,
+    /// Streams an exec had not connected when it ended, oldest first. The guest opened them
+    /// before it said so, but on connections of their own, which may be heard of later: an
+    /// exec that failed has its outputs, and a short one its stdin.
+    late: VecDeque<(u32, BTreeSet<ExecStream>)>,
+}
+
+impl Table {
+    /// Forgets exec `id`, except for the streams that may still come.
+    fn retire(&mut self, id: u32) {
+        let Some(e) = self.live.remove(&id) else { return };
+        let missing = e.missing();
+        if !missing.is_empty() {
+            if self.late.len() >= MAX_LATE {
+                self.late.pop_front();
+            }
+            self.late.push_back((id, missing));
+        }
+    }
+
+    /// Whether this is a stream an ended exec had yet to connect: each may come once.
+    fn came_late(&mut self, id: u32, stream: ExecStream) -> bool {
+        let Some(i) = self.late.iter().position(|(l, s)| *l == id && s.contains(&stream)) else {
+            return false;
+        };
+        let streams = &mut self.late[i].1;
+        streams.remove(&stream);
+        if streams.is_empty() {
+            self.late.remove(i);
+        }
+        true
+    }
+}
+
 /// A session's execs.
 pub struct Execs {
-    map: Mutex<BTreeMap<u32, Entry>>,
+    map: Mutex<Table>,
     /// The most at once.
     max: usize,
     /// What was asked of the guest, oldest first: it answers in order. Locked before `door`.
@@ -166,7 +219,7 @@ impl Execs {
         Ok(())
     }
 
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<u32, Entry>> {
+    fn lock(&self) -> MutexGuard<'_, Table> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -177,7 +230,7 @@ impl Execs {
     /// Holds new execs back for a snapshot; refused while one runs.
     pub fn freeze(&self) -> Result<(), String> {
         let mut door = self.door();
-        match self.lock().len() {
+        match self.lock().live.len() {
             0 => {}
             1 => return Err("an exec is running in the guest".into()),
             n => return Err(format!("{n} execs are running in the guest")),
@@ -206,13 +259,13 @@ impl Execs {
             return Err("a snapshot of the guest is taking too long".into());
         }
         let mut map = self.lock();
-        if id == 0 || map.contains_key(&id) {
+        if id == 0 || map.live.contains_key(&id) {
             return Err(format!("exec id {id} is in use"));
         }
-        if map.len() >= self.max {
+        if map.live.len() >= self.max {
             return Err(format!("at most {} execs run at once", self.max));
         }
-        map.insert(
+        map.live.insert(
             id,
             Entry {
                 state: State::Sent,
@@ -240,7 +293,7 @@ impl Execs {
             }
             _ => return Ok(()),
         };
-        let Some(e) = map.get_mut(&id) else {
+        let Some(e) = map.live.get_mut(&id) else {
             return Err(format!("{name} for exec {id}, which the host did not start"));
         };
         match (msg, e.state) {
@@ -250,7 +303,7 @@ impl Execs {
             }
             (GuestMessage::ExecFailed(f), State::Sent) => {
                 e.send(id, ExecEvent::Failed(f.message.clone()));
-                map.remove(&id);
+                map.retire(id);
             }
             (GuestMessage::ExecExited(x), State::Started) => {
                 e.state = State::Exited(x.exit_code());
@@ -266,10 +319,17 @@ impl Execs {
 
     /// A connection on port 1029 opened with `(id, stream)`: what it relays. `Err` is a
     /// violation (an exec the host did not start, a stream it does not have, a second
-    /// connection for one).
+    /// connection for one). A stream that an exec opened before it ended is none.
     pub fn connect(&self, id: u32, stream: ExecStream) -> Result<Relay, String> {
         let mut map = self.lock();
-        let Some(e) = map.get_mut(&id) else {
+        if map.came_late(id, stream) {
+            // Nobody waits for it any more: drained, or ended at once.
+            return Ok(match stream {
+                ExecStream::Stdin => Relay::In(Box::new(std::io::empty())),
+                _ => Relay::Out(Box::new(std::io::sink())),
+            });
+        }
+        let Some(e) = map.live.get_mut(&id) else {
             return Err(format!(
                 "a {stream:?} stream for exec {id}, which the host did not start"
             ));
@@ -294,7 +354,7 @@ impl Execs {
     /// An output stream of exec `id` reached EOF.
     pub fn output_closed(&self, id: u32) {
         let mut map = self.lock();
-        if let Some(e) = map.get_mut(&id) {
+        if let Some(e) = map.live.get_mut(&id) {
             e.open = e.open.saturating_sub(1);
             Self::settle(&mut map, id);
         }
@@ -302,13 +362,13 @@ impl Execs {
 
     /// Reports the exit once both the guest's `ExecExited` and EOF on every output
     /// stream have arrived, and forgets the exec.
-    fn settle(map: &mut BTreeMap<u32, Entry>, id: u32) {
-        if let Some(e) = map.get(&id)
+    fn settle(map: &mut Table, id: u32) {
+        if let Some(e) = map.live.get(&id)
             && let State::Exited(code) = e.state
             && e.open == 0
         {
             e.send(id, ExecEvent::Exited(code));
-            map.remove(&id);
+            map.retire(id);
         }
     }
 
@@ -320,7 +380,7 @@ impl Execs {
         // Whoever asked learns that there is no answer.
         self.asked.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut map = self.lock();
-        for (id, e) in std::mem::take(&mut *map) {
+        for (id, e) in std::mem::take(&mut map.live) {
             match e.state {
                 State::Sent => e.send(id, ExecEvent::Failed("the VM ended before the exec started".into())),
                 State::Started => e.send(id, ExecEvent::Exited(EXEC_KILLED)),
@@ -332,29 +392,18 @@ impl Execs {
     /// The streams the host's execs may still connect: what a guest may have open on
     /// port 1029 before it has said which stream each is.
     pub fn unconnected(&self) -> usize {
-        self.lock()
-            .values()
-            .map(|e| {
-                [
-                    ExecStream::Stdin,
-                    ExecStream::Stdout,
-                    ExecStream::Stderr,
-                    ExecStream::Tty,
-                ]
-                .into_iter()
-                .filter(|s| e.expects(*s) && !e.connected.contains(s))
-                .count()
-            })
-            .sum()
+        let map = self.lock();
+        let late: usize = map.late.iter().map(|(_, s)| s.len()).sum();
+        map.live.values().map(|e| e.missing().len()).sum::<usize>() + late
     }
 
     /// Execs not yet reported.
     pub fn len(&self) -> usize {
-        self.lock().len()
+        self.lock().live.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.lock().is_empty()
+        self.lock().live.is_empty()
     }
 }
 
@@ -434,6 +483,44 @@ mod tests {
         let failed = GuestMessage::ExecFailed(ExecFailed::new(1, None, "x"));
         assert!(x.guest(&failed).is_err(), "failed after started");
         assert!(x.guest(&started(7)).is_err());
+    }
+
+    /// The guest opens an exec's streams before it knows that the command cannot start (or
+    /// that it was a short one), and the host may hear of them in any order.
+    #[test]
+    fn streams_that_come_after_their_exec_ended_are_no_violation() {
+        let (x, tx, _rx) = execs();
+        x.add(1, false, streams(false), tx.clone()).unwrap();
+        x.connect(1, ExecStream::Stdout).unwrap();
+        x.guest(&GuestMessage::ExecFailed(ExecFailed::new(1, Some(2), "x")))
+            .unwrap();
+        assert!(x.is_empty());
+        assert_eq!(x.unconnected(), 1);
+        assert!(x.connect(1, ExecStream::Stdout).is_err(), "a second stdout");
+        assert!(x.connect(1, ExecStream::Stdin).is_err(), "it had none");
+        assert!(matches!(x.connect(1, ExecStream::Stderr).unwrap(), Relay::Out(_)));
+        x.output_closed(1);
+        assert!(x.connect(1, ExecStream::Stderr).is_err(), "a second stderr");
+
+        x.add(2, false, streams(true), tx.clone()).unwrap();
+        x.guest(&started(2)).unwrap();
+        for s in [ExecStream::Stdout, ExecStream::Stderr] {
+            x.connect(2, s).unwrap();
+            x.output_closed(2);
+        }
+        x.guest(&exited(2, 0)).unwrap();
+        assert!(matches!(x.connect(2, ExecStream::Stdin).unwrap(), Relay::In(_)));
+        assert_eq!(x.unconnected(), 0);
+
+        // A guest that never connects them makes the host remember only so many.
+        for id in 3..1000 {
+            x.add(id, true, streams(false), tx.clone()).unwrap();
+            x.guest(&GuestMessage::ExecFailed(ExecFailed::new(id, None, "x")))
+                .unwrap();
+        }
+        assert_eq!(x.unconnected(), MAX_LATE);
+        assert!(x.connect(3, ExecStream::Tty).is_err());
+        x.connect(999, ExecStream::Tty).unwrap();
     }
 
     #[test]
