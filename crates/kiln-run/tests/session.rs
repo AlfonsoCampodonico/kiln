@@ -13,9 +13,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use kiln_proto::{
-    Config, EXIT_INFRA, ExecExited, ExecStarted, ExecStream, ExitMethod, Exited, GuestMessage, Hello, HostMessage,
-    InitFailed, Process, Ready, Reconnect, Resume, Scratch, Service, Shutdown, Stage, WindowSize, port, read_message,
-    write_message,
+    Config, EXIT_INFRA, ExecExited, ExecFailed, ExecStarted, ExecStream, ExitMethod, Exited, GuestMessage, Hello,
+    HostMessage, InitFailed, Process, Ready, Reconnect, Resume, Scratch, Service, Shutdown, Stage, WindowSize, port,
+    read_message, write_message,
 };
 use kiln_run::control::{Client, ExecRequest, Server};
 use kiln_run::record::{self, Record};
@@ -1867,6 +1867,66 @@ fn execs_run_through_the_control_socket() {
         let e = start(request(&[&big], false)).wait().unwrap_err();
         assert!(e.contains("bytes"), "{e}");
         drop(start(request(&["sleep"], false)));
+    });
+    assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
+}
+
+/// A command that cannot start fails its own exec only, even when the host hears of that
+/// before it hears of the streams the guest had opened for it.
+#[test]
+fn a_failed_execs_late_streams_do_not_end_the_run() {
+    let vm = fake(|sock, _| {
+        let (mut c, out, err) = boot4(&sock);
+        let HostMessage::ExecStart(e) = next_host(&mut c) else {
+            panic!()
+        };
+        send(
+            &mut c,
+            GuestMessage::ExecFailed(ExecFailed::new(e.id, Some(2), "exec /missing: no such file")),
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        for s in [ExecStream::Stdout, ExecStream::Stderr] {
+            let mut rest = Vec::new();
+            let mut s = exec_stream(&sock, e.id, s);
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            s.read_to_end(&mut rest).unwrap();
+        }
+        // The run goes on.
+        let HostMessage::ExecStart(e) = next_host(&mut c) else {
+            panic!()
+        };
+        send(&mut c, GuestMessage::ExecStarted(ExecStarted { id: e.id }));
+        drop([ExecStream::Stdout, ExecStream::Stderr].map(|s| exec_stream(&sock, e.id, s)));
+        send(
+            &mut c,
+            GuestMessage::ExecExited(ExecExited {
+                id: e.id,
+                signaled: false,
+                code: 4,
+                oom: false,
+            }),
+        );
+        drop((out, err));
+        exited(&mut c, 0);
+    });
+    let (st, _) = streams(None);
+    let mut s = Session::start(vm, config(), st, opts_exec()).unwrap();
+    assert!(s.wait_running());
+    let run = Controlled::new(&s, None);
+    let (o, ()) = drive(s, |_| {
+        let null = std::fs::File::options().write(true).open("/dev/null").unwrap();
+        let exec = |cmd: &str| {
+            let request = ExecRequest {
+                cmd: vec![cmd.into()],
+                ..ExecRequest::default()
+            };
+            let e = run.client().exec(request, None, null.as_fd(), null.as_fd()).unwrap();
+            e.wait()
+        };
+        let e = exec("/missing").unwrap_err();
+        assert!(e.contains("no such file"), "{e}");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(exec("true"), Ok(4));
     });
     assert_eq!((o.violation.as_deref(), o.exit_code), (None, 0), "{o:?}");
 }
