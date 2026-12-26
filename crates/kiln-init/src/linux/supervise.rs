@@ -122,7 +122,7 @@ pub fn run(
                     if let Some(i) = s.running(child) {
                         s.exited(i, status, config.shutdown_grace_secs);
                     } else if let Some(e) = execs.remove(&child) {
-                        report(e, status);
+                        report(e.id, e.outputs, e.tty, status);
                     }
                 }
                 s.advance();
@@ -210,6 +210,12 @@ pub fn run(
             Some(Event::Host(HostMessage::RunStep(_) | HostMessage::Finish)) => {
                 return Err(Failure::msg("protocol violation: a build message outside build mode"));
             }
+            Some(Event::Host(
+                HostMessage::ContainerStart(_) | HostMessage::ContainerUpdate(_) | HostMessage::StatsRequest(_),
+            )) => {
+                return Err(Failure::msg("protocol violation: a pod message outside pod mode"));
+            }
+            Some(Event::Spawned(_)) => unreachable!("only pod mode starts processes in threads"),
             Some(Event::HostError(e)) => return Err(Failure::msg(format!("protocol violation: {e}"))),
             Some(Event::HostClosed) => return Err(Failure::msg("the host closed the control connection")),
         }
@@ -352,22 +358,28 @@ fn share(now: Instant, deadline: Instant, left: usize) -> Instant {
 
 /// An exec ended: once its output has reached EOF, `ExecExited` (from a thread, so a
 /// background process holding its output does not hold the supervisor).
-fn report(e: Exec, status: WaitStatus) {
+pub(super) fn report(id: u32, outputs: Vec<std::thread::JoinHandle<()>>, tty: Option<OwnedFd>, status: WaitStatus) {
     let Exited { signaled, code, .. } = exited(status);
-    let id = e.id;
+    let ended = GuestMessage::ExecExited(ExecExited {
+        id,
+        signaled,
+        code,
+        oom: false,
+    });
+    let late = ended.clone();
     let spawned = std::thread::Builder::new().name("exec-exit".into()).spawn(move || {
-        for relay in e.outputs {
+        for relay in outputs {
             let _ = relay.join();
         }
-        drop(e.tty);
-        send_exec(&GuestMessage::ExecExited(ExecExited { id, signaled, code }));
+        drop(tty);
+        send_exec(&late);
     });
     if spawned.is_err() {
-        send_exec(&GuestMessage::ExecExited(ExecExited { id, signaled, code }));
+        send_exec(&ended);
     }
 }
 
-fn exited(status: WaitStatus) -> Exited {
+pub(super) fn exited(status: WaitStatus) -> Exited {
     match (status.exit_status(), status.terminating_signal()) {
         (Some(code), _) => Exited::main(false, code),
         (None, Some(sig)) => Exited::main(true, sig),

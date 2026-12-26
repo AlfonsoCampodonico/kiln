@@ -31,11 +31,13 @@ pub struct Settings {
     pub vmm: VmmKind,
     pub default_cpus: u8,
     pub max_cpus: u8,
-    /// Guest memory for a container without a memory limit (D3).
+    /// Guest memory for the containers without a memory limit (D3), together.
     pub default_memory_mib: u32,
-    /// Each container VM's scratch disk, its writable layer.
+    /// The most a pod's VM grows to; `None`: see [`crate::sizing`].
+    pub max_memory_mib: Option<u32>,
+    /// A pod's room for its containers' writable layers.
     pub scratch_disk: u64,
-    /// Each pod's disk for its `emptyDir` volumes, shared by its containers in turn.
+    /// A pod's room for its `emptyDir` volumes, on the same disk.
     pub pod_disk: u64,
     pub boot_timeout: Duration,
     /// Link-local or node addresses the guest may reach anyway (design §6.1).
@@ -57,6 +59,8 @@ struct Raw {
     max_cpus: Option<u8>,
     #[serde(default)]
     default_memory_mib: Option<u32>,
+    #[serde(default)]
+    max_memory_mib: Option<u32>,
     #[serde(default)]
     scratch_disk: Option<String>,
     #[serde(default)]
@@ -99,6 +103,9 @@ impl Settings {
         if default_memory_mib < 64 {
             return Err(invalid("default_memory_mib", "at least 64"));
         }
+        if raw.max_memory_mib.is_some_and(|m| m < default_memory_mib) {
+            return Err(invalid("max_memory_mib", "at least default_memory_mib"));
+        }
         let scratch_disk = match &raw.scratch_disk {
             None => kiln_run::options::DEFAULT_DISK,
             Some(s) => parse_size(s).map_err(|e| invalid("scratch_disk", e))?,
@@ -109,6 +116,8 @@ impl Settings {
             Some(s) => parse_size(s).map_err(|e| invalid("pod_disk", e))?,
         };
         kiln_run::options::check_disk(pod_disk).map_err(|e| invalid("pod_disk", e))?;
+        kiln_run::options::check_disk(scratch_disk.saturating_add(pod_disk))
+            .map_err(|e| invalid("scratch_disk and pod_disk together", e))?;
         let egress_allow = raw
             .egress_allow
             .iter()
@@ -130,6 +139,7 @@ impl Settings {
             default_cpus,
             max_cpus,
             default_memory_mib,
+            max_memory_mib: raw.max_memory_mib,
             scratch_disk,
             pod_disk,
             boot_timeout: Duration::from_secs(raw.boot_timeout_secs.unwrap_or(30)),

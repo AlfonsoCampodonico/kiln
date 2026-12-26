@@ -356,6 +356,21 @@ impl Config {
                 return Err(invalid("disks or sourceDateEpoch outside build mode"));
             }
             Mode::Run => self.process.validate("Config")?,
+            Mode::Pod => {
+                if self.process != Process::default()
+                    || self.tty.is_some()
+                    || self.interactive
+                    || !self.services.is_empty()
+                    || !self.volumes.is_empty()
+                    || self.pod_disk.is_some()
+                    || !self.disks.is_empty()
+                    || self.source_date_epoch.is_some()
+                {
+                    return Err(invalid(
+                        "pod mode with a process, a terminal, stdin, services, volumes or build disks",
+                    ));
+                }
+            }
             Mode::Build => {
                 if self.process != Process::default()
                     || self.tty.is_some()
@@ -406,6 +421,9 @@ impl Config {
         }
         for v in &self.volumes {
             v.validate()?;
+            if v.required_version() > 1 {
+                return Err(invalid(format!("volume {} needs pod mode", v.path)));
+            }
             if matches!(v.kind, VolumeKind::EmptyDir { .. }) && self.pod_disk.is_none() {
                 return Err(invalid(format!("emptyDir {} without a pod disk", v.path)));
             }
@@ -426,10 +444,12 @@ impl Config {
     }
 
     /// The lowest protocol version that defines everything this `Config` uses
-    /// (spec §9.8 rule 3): 3 in build mode, 2 with services, else 1. Everything
+    /// (spec §9.8 rule 3): 4 in pod mode, 3 in build mode, 2 with services, else 1. Everything
     /// before version 2 counts as version 1.
     pub fn required_version(&self) -> u32 {
-        if self.mode == Mode::Build {
+        if self.mode == Mode::Pod {
+            crate::POD_VERSION
+        } else if self.mode == Mode::Build {
             3
         } else if self.services.is_empty() {
             1
@@ -836,10 +856,15 @@ mod tests {
             Volume {
                 path: "/etc/cfg".into(),
                 kind: VolumeKind::Files { file: false },
+                read_only: false,
             },
             Volume {
                 path: "/cache".into(),
-                kind: VolumeKind::EmptyDir { name: "cache".into() },
+                kind: VolumeKind::EmptyDir {
+                    name: "cache".into(),
+                    sub_path: None,
+                },
+                read_only: false,
             },
         ];
         assert!(c.validate().is_err(), "an emptyDir needs the pod disk");

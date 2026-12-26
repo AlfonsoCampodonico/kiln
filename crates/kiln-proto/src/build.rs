@@ -36,6 +36,8 @@ pub enum Mode {
     Run,
     /// Run build steps and seal each one's changes (version 3).
     Build,
+    /// Run a pod's containers, each started by a message (version 5).
+    Pod,
 }
 
 impl Mode {

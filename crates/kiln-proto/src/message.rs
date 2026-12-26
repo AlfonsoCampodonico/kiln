@@ -8,6 +8,7 @@ use crate::build::{RunStep, StepExited, StepSealed};
 use crate::config::Config;
 use crate::error::{ProtoError, Result};
 use crate::exec::{ExecExited, ExecFailed, ExecSignal, ExecStart, ExecStarted, ExecWindowSize, check_code, check_id};
+use crate::pod::{ContainerStart, ContainerUpdate, ContainerUpdated, Stats, StatsRequest};
 use crate::volume::FileUpdate;
 
 /// The number of `kiln-init` stages (spec §9.6).
@@ -197,6 +198,10 @@ pub enum GuestMessage {
     StepExited(StepExited),
     /// Version 3: the build step's diff is on the output disk.
     StepSealed(StepSealed),
+    /// Version 5: the answer to `ContainerUpdate`.
+    ContainerUpdated(ContainerUpdated),
+    /// Version 5: the answer to `StatsRequest`.
+    Stats(Box<Stats>),
     /// Version 4: the last message before a snapshot; the guest has parked its output.
     Suspended,
     /// Version 4: the first message of a new control connection.
@@ -218,6 +223,12 @@ pub enum HostMessage {
     RunStep(Box<RunStep>),
     /// Version 3: the build is over; sync and end the VM.
     Finish,
+    /// Version 5: start a container of the pod.
+    ContainerStart(Box<ContainerStart>),
+    /// Version 5: change a container's limits.
+    ContainerUpdate(ContainerUpdate),
+    /// Version 5: ask for a container's usage.
+    StatsRequest(StatsRequest),
     /// Version 4: close every connection, a snapshot may follow; then connect again.
     Suspend,
     /// Version 4: the answer to `Reconnect`.
@@ -244,7 +255,11 @@ const RUN_STEP: u8 = 17;
 const FINISH: u8 = 18;
 const STEP_EXITED: u8 = 19;
 const STEP_SEALED: u8 = 20;
-// 21 to 25 are reserved.
+const CONTAINER_START: u8 = 21;
+const CONTAINER_UPDATE: u8 = 22;
+const CONTAINER_UPDATED: u8 = 23;
+const STATS_REQUEST: u8 = 24;
+const STATS: u8 = 25;
 const SUSPEND: u8 = 26;
 const SUSPENDED: u8 = 27;
 const RECONNECT: u8 = 28;
@@ -272,6 +287,11 @@ fn type_name(ty: u8) -> Option<&'static str> {
         FINISH => "Finish",
         STEP_EXITED => "StepExited",
         STEP_SEALED => "StepSealed",
+        CONTAINER_START => "ContainerStart",
+        CONTAINER_UPDATE => "ContainerUpdate",
+        CONTAINER_UPDATED => "ContainerUpdated",
+        STATS_REQUEST => "StatsRequest",
+        STATS => "Stats",
         SUSPEND => "Suspend",
         SUSPENDED => "Suspended",
         RECONNECT => "Reconnect",
@@ -365,6 +385,8 @@ impl Message for GuestMessage {
             GuestMessage::ExecFailed(_) => EXEC_FAILED,
             GuestMessage::StepExited(_) => STEP_EXITED,
             GuestMessage::StepSealed(_) => STEP_SEALED,
+            GuestMessage::ContainerUpdated(_) => CONTAINER_UPDATED,
+            GuestMessage::Stats(_) => STATS,
             GuestMessage::Suspended => SUSPENDED,
             GuestMessage::Reconnect(_) => RECONNECT,
         }
@@ -406,6 +428,11 @@ impl Message for GuestMessage {
             }
             GuestMessage::StepExited(e) => e.validate(),
             GuestMessage::StepSealed(s) => s.validate(),
+            GuestMessage::ContainerUpdated(u) => {
+                check_id("ContainerUpdated", u.id)?;
+                check_text("ContainerUpdated", u.error.as_deref().unwrap_or(""))
+            }
+            GuestMessage::Stats(s) => check_id("Stats", s.id),
         }
     }
 
@@ -422,6 +449,8 @@ impl Message for GuestMessage {
             GuestMessage::ExecFailed(f) => json(f),
             GuestMessage::StepExited(e) => json(e),
             GuestMessage::StepSealed(s) => json(s),
+            GuestMessage::ContainerUpdated(u) => json(u),
+            GuestMessage::Stats(s) => json(s),
         }
     }
 
@@ -440,6 +469,8 @@ impl Message for GuestMessage {
             EXEC_FAILED => GuestMessage::ExecFailed(parse(ty, payload)?),
             STEP_EXITED => GuestMessage::StepExited(parse(ty, payload)?),
             STEP_SEALED => GuestMessage::StepSealed(parse(ty, payload)?),
+            CONTAINER_UPDATED => GuestMessage::ContainerUpdated(parse(ty, payload)?),
+            STATS => GuestMessage::Stats(Box::new(parse(ty, payload)?)),
             SUSPENDED => {
                 parse::<Empty>(ty, payload)?;
                 GuestMessage::Suspended
@@ -465,6 +496,9 @@ impl Message for HostMessage {
             HostMessage::FileUpdate(_) => FILE_UPDATE,
             HostMessage::RunStep(_) => RUN_STEP,
             HostMessage::Finish => FINISH,
+            HostMessage::ContainerStart(_) => CONTAINER_START,
+            HostMessage::ContainerUpdate(_) => CONTAINER_UPDATE,
+            HostMessage::StatsRequest(_) => STATS_REQUEST,
             HostMessage::Suspend => SUSPEND,
             HostMessage::Resume(_) => RESUME,
         }
@@ -487,6 +521,9 @@ impl Message for HostMessage {
             HostMessage::ExecWindowSize(w) => check_id("ExecWindowSize", w.id),
             HostMessage::FileUpdate(u) => u.validate(),
             HostMessage::RunStep(s) => s.validate(),
+            HostMessage::ContainerStart(c) => c.validate(),
+            HostMessage::ContainerUpdate(u) => u.validate(),
+            HostMessage::StatsRequest(s) => check_id("StatsRequest", s.id),
             HostMessage::Resume(r) => r.validate(),
             HostMessage::Signal(_)
             | HostMessage::Shutdown(_)
@@ -507,6 +544,9 @@ impl Message for HostMessage {
             HostMessage::ExecWindowSize(w) => json(w),
             HostMessage::FileUpdate(u) => json(u),
             HostMessage::RunStep(s) => json(s),
+            HostMessage::ContainerStart(c) => json(c),
+            HostMessage::ContainerUpdate(u) => json(u),
+            HostMessage::StatsRequest(s) => json(s),
             HostMessage::Finish | HostMessage::Suspend => json(&Empty {}),
             HostMessage::Resume(r) => json(r),
         }
@@ -527,6 +567,9 @@ impl Message for HostMessage {
                 parse::<Empty>(ty, payload)?;
                 HostMessage::Finish
             }
+            CONTAINER_START => HostMessage::ContainerStart(Box::new(parse(ty, payload)?)),
+            CONTAINER_UPDATE => HostMessage::ContainerUpdate(parse(ty, payload)?),
+            STATS_REQUEST => HostMessage::StatsRequest(parse(ty, payload)?),
             SUSPEND => {
                 parse::<Empty>(ty, payload)?;
                 HostMessage::Suspend
@@ -670,12 +713,10 @@ mod tests {
         assert!(GuestMessage::decode(28, br#"{"protocol":3}"#).is_err());
         assert!(HostMessage::decode(27, b"{}").is_err());
         assert!(GuestMessage::decode(26, b"{}").is_err());
-        for reserved in 21..=25 {
-            assert!(matches!(
-                HostMessage::decode(reserved, b"{}"),
-                Err(ProtoError::UnknownType(_))
-            ));
-        }
+        assert!(matches!(
+            HostMessage::decode(30, b"{}"),
+            Err(ProtoError::UnknownType(_))
+        ));
     }
 
     #[test]

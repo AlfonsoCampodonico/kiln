@@ -15,6 +15,8 @@ pub const CONTAINER_TYPE: &str = "io.kubernetes.cri.container-type";
 pub const SANDBOX_ID: &str = "io.kubernetes.cri.sandbox-id";
 /// The pod's uid, which names its directory under kubelet's pods.
 pub const SANDBOX_UID: &str = "io.kubernetes.cri.sandbox-uid";
+/// On the sandbox: the sum of the pod's memory limits, in bytes.
+pub const SANDBOX_MEMORY: &str = "io.kubernetes.cri.sandbox-memory";
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,14 +46,27 @@ pub struct Process {
     pub env: Vec<String>,
     #[serde(default)]
     pub cwd: String,
+    #[serde(default)]
+    pub capabilities: Option<Capabilities>,
+    #[serde(default)]
+    pub no_new_privileges: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+pub struct Capabilities {
+    #[serde(default)]
+    pub bounding: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct User {
     #[serde(default)]
     pub uid: u32,
     #[serde(default)]
     pub gid: u32,
+    #[serde(default)]
+    pub additional_gids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -74,6 +89,13 @@ pub struct Linux {
     pub cgroups_path: Option<String>,
     #[serde(default)]
     pub resources: Option<Resources>,
+    #[serde(default)]
+    pub devices: Vec<Device>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Device {
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -90,6 +112,17 @@ pub struct Resources {
     pub cpu: Option<Cpu>,
     #[serde(default)]
     pub memory: Option<Memory>,
+    #[serde(default)]
+    pub pids: Option<Pids>,
+    /// cgroup v2 files and their values.
+    #[serde(default)]
+    pub unified: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Pids {
+    #[serde(default)]
+    pub limit: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -98,6 +131,8 @@ pub struct Cpu {
     pub quota: Option<i64>,
     #[serde(default)]
     pub period: Option<u64>,
+    #[serde(default)]
+    pub shares: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -111,7 +146,7 @@ pub struct Memory {
 pub enum TaskKind {
     /// A pod's pause container: never a VM (design §4).
     Sandbox,
-    /// A container that boots its own VM, in the pod `sandbox_id` when CRI made it.
+    /// A container in the VM of its pod `sandbox_id`, or without CRI in one of its own.
     Container { sandbox_id: Option<String> },
 }
 
@@ -131,12 +166,12 @@ impl Spec {
         }
     }
 
-    /// The pod's id: what one shim process serves.
     /// The pod's uid (CRI's annotation).
     pub fn pod_uid(&self) -> Option<&str> {
         self.annotations.get(SANDBOX_UID).map(String::as_str)
     }
 
+    /// The pod's id: what one shim process serves.
     pub fn group(&self) -> Option<&str> {
         self.annotations.get(SANDBOX_ID).map(String::as_str)
     }
@@ -155,6 +190,17 @@ impl Spec {
     /// The spec puts the task in the host's network namespace (`hostNetwork: true`).
     pub fn host_network(&self) -> bool {
         self.linux.is_some() && self.namespace("network").is_none()
+    }
+
+    /// The container joins another's PID namespace: the pod's (`shareProcessNamespace`), or
+    /// (an ephemeral container's target) one that the pod's shows as well.
+    pub fn pod_pids(&self) -> bool {
+        self.namespace("pid").is_some_and(|n| n.path.is_some())
+    }
+
+    /// The pod's memory limits together, in bytes (on its sandbox, when every one is set).
+    pub fn sandbox_memory(&self) -> Option<u64> {
+        self.annotations.get(SANDBOX_MEMORY)?.parse().ok().filter(|n| *n > 0)
     }
 
     pub fn cgroups_path(&self) -> Option<&str> {

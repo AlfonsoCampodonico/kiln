@@ -1,14 +1,15 @@
 //! The shim's tasks (design §4, §7.5): their lifecycle, exit statuses and events, over
 //! a [`Backend`] that runs their processes. One shim serves one pod: its sandbox task
-//! (the pause process) and its containers, of which at most one may be created or
-//! running at a time, so init containers run in sequence and each boots its own VM.
-//! A running container also has execs (kiln-shim exec and volumes design §5.5): extra
-//! processes in its VM, each with its own lifecycle and exit.
+//! (the pause process) and its containers, which run in the pod's one VM. A running
+//! container also has execs (kiln-shim exec and volumes design §5.5): extra
+//! processes in it, each with its own lifecycle and exit.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::SystemTime;
+
+use kiln_proto::{Limits, Usage};
 
 use crate::error::{Error, Result};
 
@@ -46,7 +47,7 @@ pub struct Stdio {
 pub enum Launch {
     /// The pod's sandbox: a process that holds the pod netns (`None`: the caller's).
     Pause { netns: Option<PathBuf> },
-    /// A container's VM.
+    /// A container in its pod's VM.
     Vm(Box<crate::service::VmLaunch>),
 }
 
@@ -61,21 +62,14 @@ pub struct CreateTask {
     pub launch: Launch,
 }
 
-impl CreateTask {
-    fn sandbox(&self) -> bool {
-        matches!(self.launch, Launch::Pause { .. })
-    }
-}
-
 /// The most execs a container has at once (created or running).
 pub const MAX_EXECS: usize = kiln_proto::MAX_EXECS;
 
-/// An exec to create in a container's VM.
+/// An exec to create in a container.
 #[derive(Debug, Clone)]
 pub struct ExecLaunch {
-    /// The host's id for it inside the VM (S5), chosen by [`Tasks`].
-    pub id: u32,
     pub process: kiln_proto::Process,
+    pub privileges: kiln_proto::Privileges,
     pub stdio: Stdio,
 }
 
@@ -94,7 +88,25 @@ pub trait Process: Send + Sync {
     fn close_stdin(&self) -> Result<()>;
     /// Blocks until the process ends; its exit code, or [`EXIT_LOST`].
     fn wait(&self) -> u32;
-    /// Creates an exec in the process's VM (prepared, not started).
+    /// Changes the process's limits; `change` makes the new ones of those it has. The
+    /// pod's sandbox has none of its own.
+    fn update(&self, _change: &dyn Fn(Limits) -> Limits) -> Result<()> {
+        Ok(())
+    }
+    /// What it uses.
+    fn stats(&self) -> Result<Usage> {
+        Ok(Usage {
+            memory_limit_bytes: u64::MAX,
+            pids: 1,
+            pids_limit: u64::MAX,
+            ..Usage::default()
+        })
+    }
+    /// Once it has ended: the kernel's OOM killer killed in it.
+    fn oom_killed(&self) -> bool {
+        false
+    }
+    /// Creates an exec in the process's container (prepared, not started).
     fn exec(&self, _exec: &ExecLaunch) -> Result<Arc<dyn ExecProcess>> {
         Err(Error::Refused("this task runs no VM to exec in".into()))
     }
@@ -122,6 +134,10 @@ pub enum Event {
     Start {
         id: String,
         pid: u32,
+    },
+    /// Before the `Exit` of a container that ran out of memory.
+    Oom {
+        id: String,
     },
     Exit {
         id: String,
@@ -163,8 +179,6 @@ pub struct TaskState {
 
 struct Entry {
     bundle: String,
-    group: Option<String>,
-    sandbox: bool,
     stdio: Stdio,
     process: Arc<dyn Process>,
     status: Status,
@@ -172,8 +186,6 @@ struct Entry {
     starting: bool,
     exit: Option<Exit>,
     execs: BTreeMap<String, ExecEntry>,
-    /// The last exec id handed out in this container's VM.
-    last_exec: u32,
 }
 
 struct ExecEntry {
@@ -231,19 +243,8 @@ impl Tasks {
             if tasks.contains_key(&task.id) {
                 return Err(Error::Refused(format!("task {} already exists", task.id)));
             }
-            if !task.sandbox()
-                && tasks.values().any(|e| {
-                    !e.sandbox && e.group == task.group && matches!(e.status, Status::Created | Status::Running)
-                })
-            {
-                return Err(Error::Refused(
-                    "kiln runs one container per pod at a time (kiln-shim spec D2: sidecars and multi-container \
-                     pods are not supported)"
-                        .into(),
-                ));
-            }
         }
-        // The backend may take seconds (a VM worker's preparation): outside the lock.
+        // The backend may take seconds (the pod's VM starts with its first container): outside the lock.
         let process = self.backend.create(&task)?;
         let pid = process.pid();
         let mut tasks = self.shared.lock();
@@ -255,15 +256,12 @@ impl Tasks {
             task.id.clone(),
             Entry {
                 bundle: task.bundle.clone(),
-                group: task.group.clone(),
-                sandbox: task.sandbox(),
                 stdio: task.stdio.clone(),
                 process: process.clone(),
                 status: Status::Created,
                 starting: false,
                 exit: None,
                 execs: BTreeMap::new(),
-                last_exec: 0,
             },
         );
         (self.shared.publish)(Event::Create {
@@ -294,6 +292,9 @@ impl Tasks {
                     };
                     e.status = Status::Stopped;
                     e.exit = Some(exit);
+                    if process.oom_killed() {
+                        (shared.publish)(Event::Oom { id: id.clone() });
+                    }
                     (shared.publish)(Event::Exit {
                         id: id.clone(),
                         pid,
@@ -398,6 +399,19 @@ impl Tasks {
         Ok(vec![self.state(id)?.pid])
     }
 
+    /// Changes a task's limits, as [`Process::update`].
+    pub fn update(&self, id: &str, change: &dyn Fn(Limits) -> Limits) -> Result<()> {
+        self.process(id)?.update(change)
+    }
+
+    /// What a running task uses.
+    pub fn stats(&self, id: &str) -> Result<Usage> {
+        if self.state(id)?.status != Status::Running {
+            return Err(Error::NotFound(format!("task {id} is not running")));
+        }
+        self.process(id)?.stats()
+    }
+
     pub fn resize(&self, id: &str, rows: u16, cols: u16) -> Result<()> {
         self.process(id)?.resize(rows, cols)
     }
@@ -406,9 +420,9 @@ impl Tasks {
         self.process(id)?.close_stdin()
     }
 
-    /// Creates exec `exec_id` in running task `id` from `process` and `stdio`.
-    pub fn exec(&self, id: &str, exec_id: &str, process: kiln_proto::Process, stdio: Stdio) -> Result<()> {
-        let (task, launch) = {
+    /// Creates exec `exec_id` in running task `id`.
+    pub fn exec(&self, id: &str, exec_id: &str, launch: &ExecLaunch) -> Result<()> {
+        let task = {
             let mut tasks = self.shared.lock();
             let e = tasks.get_mut(id).ok_or_else(|| not_found(id))?;
             if e.status != Status::Running {
@@ -422,16 +436,10 @@ impl Tasks {
                     "kiln runs at most {MAX_EXECS} execs per container at once"
                 )));
             }
-            e.last_exec += 1;
-            let launch = ExecLaunch {
-                id: e.last_exec,
-                process,
-                stdio: stdio.clone(),
-            };
-            (e.process.clone(), launch)
+            e.process.clone()
         };
         // Opening its FIFOs may block until containerd's side is there: outside the lock.
-        let process = task.exec(&launch)?;
+        let process = task.exec(launch)?;
         let mut tasks = self.shared.lock();
         let Some(e) = tasks.get_mut(id) else {
             let _ = process.signal(SIGKILL);
@@ -444,7 +452,7 @@ impl Tasks {
         e.execs.insert(
             exec_id.into(),
             ExecEntry {
-                stdio,
+                stdio: launch.stdio.clone(),
                 process: process.clone(),
                 status: Status::Created,
                 starting: false,
@@ -617,7 +625,9 @@ pub(crate) mod fake {
         rx: Mutex<Receiver<u32>>,
         pub signals: Mutex<Vec<i32>>,
         pub fail_start: bool,
-        pub execs: Mutex<BTreeMap<u32, Arc<FakeExec>>>,
+        pub execs: Mutex<Vec<Arc<FakeExec>>>,
+        pub limits: Mutex<Limits>,
+        pub oom: Mutex<bool>,
     }
 
     /// An exec that ends when told, or on SIGKILL (137, or 137 unstarted too).
@@ -662,8 +672,9 @@ pub(crate) mod fake {
     }
 
     impl FakeProcess {
-        pub fn exec_with(&self, id: u32) -> Arc<FakeExec> {
-            self.execs.lock().unwrap()[&id].clone()
+        /// The `n`th exec created, from 1.
+        pub fn exec_with(&self, n: usize) -> Arc<FakeExec> {
+            self.execs.lock().unwrap()[n - 1].clone()
         }
 
         pub fn end(&self, code: u32) {
@@ -703,6 +714,23 @@ pub(crate) mod fake {
         fn wait(&self) -> u32 {
             self.rx.lock().unwrap().recv().unwrap_or(EXIT_LOST)
         }
+        fn update(&self, change: &dyn Fn(Limits) -> Limits) -> Result<()> {
+            let mut l = self.limits.lock().unwrap();
+            *l = change(*l);
+            Ok(())
+        }
+        fn stats(&self) -> Result<Usage> {
+            let l = self.limits.lock().unwrap();
+            Ok(Usage {
+                memory_limit_bytes: l.memory_bytes.unwrap_or(u64::MAX),
+                pids_limit: l.pids.unwrap_or(u64::MAX),
+                memory_bytes: 4096,
+                ..Usage::default()
+            })
+        }
+        fn oom_killed(&self) -> bool {
+            *self.oom.lock().unwrap()
+        }
         fn exec(&self, exec: &ExecLaunch) -> Result<Arc<dyn ExecProcess>> {
             let (tx, rx) = channel();
             let x = Arc::new(FakeExec {
@@ -712,7 +740,7 @@ pub(crate) mod fake {
                 fail_start: exec.process.argv().first() == Some(&"nope"),
                 launch: exec.clone(),
             });
-            self.execs.lock().unwrap().insert(exec.id, x.clone());
+            self.execs.lock().unwrap().push(x.clone());
             Ok(x)
         }
     }
@@ -739,7 +767,9 @@ pub(crate) mod fake {
                 rx: Mutex::new(rx),
                 signals: Mutex::new(Vec::new()),
                 fail_start: *self.fail_start.lock().unwrap(),
-                execs: Mutex::new(BTreeMap::new()),
+                execs: Mutex::default(),
+                limits: Mutex::default(),
+                oom: Mutex::default(),
             });
             ps.insert(task.id.clone(), p.clone());
             Ok(p)
@@ -798,6 +828,7 @@ mod tests {
             .map(|e| match e {
                 Event::Create { .. } => "create",
                 Event::Start { .. } => "start",
+                Event::Oom { .. } => "oom",
                 Event::Exit { .. } => "exit",
                 Event::Delete { .. } => "delete",
                 Event::ExecAdded { .. } => "exec-added",
@@ -807,10 +838,14 @@ mod tests {
             .collect()
     }
 
-    fn argv(a: &[&str]) -> kiln_proto::Process {
-        kiln_proto::Process {
-            entrypoint: a.iter().map(|s| s.to_string()).collect(),
-            ..Default::default()
+    fn argv(a: &[&str]) -> ExecLaunch {
+        ExecLaunch {
+            process: kiln_proto::Process {
+                entrypoint: a.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+            privileges: kiln_proto::Privileges::default(),
+            stdio: Stdio::default(),
         }
     }
 
@@ -819,21 +854,15 @@ mod tests {
         let (t, backend, events) = tasks();
         let pid = t.create(container("c", None)).unwrap();
         assert!(
-            matches!(
-                t.exec("c", "e1", argv(&["sh"]), Stdio::default()),
-                Err(Error::Refused(_))
-            ),
+            matches!(t.exec("c", "e1", &argv(&["sh"])), Err(Error::Refused(_))),
             "not running yet"
         );
         t.start("c").unwrap();
-        t.exec("c", "e1", argv(&["sh"]), Stdio::default()).unwrap();
-        t.exec("c", "e2", argv(&["true"]), Stdio::default()).unwrap();
-        assert!(
-            t.exec("c", "e1", argv(&["sh"]), Stdio::default()).is_err(),
-            "same exec id"
-        );
+        t.exec("c", "e1", &argv(&["sh"])).unwrap();
+        t.exec("c", "e2", &argv(&["true"])).unwrap();
+        assert!(t.exec("c", "e1", &argv(&["sh"])).is_err(), "same exec id");
         let p = backend.get("c");
-        assert_eq!((p.exec_with(1).launch.id, p.exec_with(2).launch.id), (1, 2), "host ids");
+        assert_eq!(p.execs.lock().unwrap().len(), 2);
         assert_eq!(t.exec_state("c", "e1").unwrap().status, Status::Created);
         assert_eq!(t.start_exec("c", "e1").unwrap(), pid);
         assert_eq!(t.exec_state("c", "e1").unwrap().status, Status::Running);
@@ -867,14 +896,14 @@ mod tests {
         let (t, _backend, events) = tasks();
         t.create(container("c", None)).unwrap();
         t.start("c").unwrap();
-        t.exec("c", "bad", argv(&["nope"]), Stdio::default()).unwrap();
+        t.exec("c", "bad", &argv(&["nope"])).unwrap();
         assert!(t.start_exec("c", "bad").is_err());
         assert_eq!(t.wait_exec("c", "bad").unwrap().code, EXIT_LOST);
         assert!(!kinds(&events).contains(&"exec-exit"), "it never ran");
         for n in 0..MAX_EXECS {
-            t.exec("c", &format!("e{n}"), argv(&["sh"]), Stdio::default()).unwrap();
+            t.exec("c", &format!("e{n}"), &argv(&["sh"])).unwrap();
         }
-        let err = t.exec("c", "over", argv(&["sh"]), Stdio::default()).unwrap_err();
+        let err = t.exec("c", "over", &argv(&["sh"])).unwrap_err();
         assert!(err.to_string().contains("at most"), "{err}");
         assert!(matches!(t.start_exec("c", "nope"), Err(Error::NotFound(_))));
     }
@@ -898,22 +927,39 @@ mod tests {
     }
 
     #[test]
-    fn one_container_at_a_time() {
-        let (t, backend, _) = tasks();
+    fn a_pods_containers_run_together() {
+        let (t, backend, events) = tasks();
         t.create(sandbox("s", "p")).unwrap();
-        t.create(container("init", Some("p"))).unwrap();
-        let err = t.create(container("app", Some("p"))).unwrap_err();
-        assert!(
-            matches!(&err, Error::Refused(m) if m.contains("one container per pod at a time")),
-            "{err}"
-        );
-        // Another pod's container is not affected.
-        t.create(container("other", Some("q"))).unwrap();
-        t.start("init").unwrap();
-        backend.get("init").end(0);
-        t.wait("init").unwrap();
-        t.create(container("app", Some("p"))).unwrap();
+        for id in ["proxy", "app"] {
+            t.create(container(id, Some("p"))).unwrap();
+            t.start(id).unwrap();
+        }
         assert!(t.create(container("app", Some("p"))).is_err(), "same id twice");
+        backend.get("app").end(0);
+        t.wait("app").unwrap();
+        assert_eq!(t.state("proxy").unwrap().status, Status::Running);
+        assert!(!kinds(&events).contains(&"oom"));
+    }
+
+    #[test]
+    fn updates_stats_and_oom() {
+        let (t, backend, events) = tasks();
+        t.create(container("c", None)).unwrap();
+        assert!(matches!(t.stats("c"), Err(Error::NotFound(_))), "not running");
+        t.start("c").unwrap();
+        t.update("c", &|l| Limits { pids: Some(7), ..l }).unwrap();
+        t.update("c", &|l| Limits {
+            memory_bytes: Some(5),
+            ..l
+        })
+        .unwrap();
+        let usage = t.stats("c").unwrap();
+        assert_eq!((usage.pids_limit, usage.memory_limit_bytes), (7, 5));
+        *backend.get("c").oom.lock().unwrap() = true;
+        backend.get("c").end(137);
+        t.wait("c").unwrap();
+        assert!(matches!(t.stats("c"), Err(Error::NotFound(_))));
+        assert_eq!(kinds(&events), ["create", "start", "oom", "exit"]);
     }
 
     #[test]

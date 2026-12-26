@@ -870,14 +870,14 @@ fn bad_frames_are_violations() {
     }
     let vm = fake(|sock, killed| {
         let mut c = connect(&sock, port::CONTROL);
-        send(&mut c, GuestMessage::Hello(Hello { protocol: 5 }));
+        send(&mut c, GuestMessage::Hello(Hello { protocol: 6 }));
         wait_killed(&killed);
     });
     let (st, _) = streams(None);
     let o = Session::start(vm, config(), st, opts()).unwrap().finish_within(LIMIT);
     assert_eq!(
         o.violation.as_deref(),
-        Some("unsupported guest protocol 5 (this kiln speaks 1 to 4)")
+        Some("unsupported guest protocol 6 (this kiln speaks 1 to 5)")
     );
 }
 
@@ -1809,6 +1809,7 @@ fn execs_run_through_the_control_socket() {
                 id: e.id,
                 signaled: true,
                 code: 15,
+                oom: false,
             }),
         );
         // The second one's client goes away: SIGHUP.

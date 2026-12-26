@@ -1,0 +1,12 @@
+[package]
+name = "kiln-share"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Serves host directories and files to kiln guests over FUSE on vsock"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.5", features = ["fs", "mount", "net", "process", "thread"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = "3.27.0"
