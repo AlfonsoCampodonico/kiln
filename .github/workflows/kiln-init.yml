@@ -1,5 +1,5 @@
 # Builds, boot-tests and publishes the kiln-init that kiln pins (spec §8.1): static musl binaries
-# for x86_64 and aarch64, version INIT_VERSION (kiln-image's crate version).
+# for x86_64 and aarch64, version kiln-init's own (its Cargo.toml).
 #
 # Pull requests that change this file, and manual runs without `publish`: build and boot-test only.
 # A manual run on main with `publish` set also makes the GitHub release kiln-init-<version> and
@@ -42,7 +42,7 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
         run: |
           version=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -r '.packages[] | select(.name == "kiln-image").version')
+            jq -r '.packages[] | select(.name == "kiln-init").version')
           mkdir -p dist
           for arch in x86_64 aarch64; do
             cargo build --locked --release --target "$arch-unknown-linux-musl" -p kiln-init
@@ -116,7 +116,7 @@ jobs:
           version=${bin#kiln-init-}
           version=${version%-x86_64}
           if gh release view "kiln-init-$version" >/dev/null 2>&1; then
-            echo "::error::kiln-init-$version is already released: bump kiln-image's version"
+            echo "::error::kiln-init-$version is already released: bump kiln-init's version"
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
@@ -139,5 +139,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "kiln-init-$VERSION" dist/kiln-init-* dist/SHA256SUMS --target "$GITHUB_SHA" \
-            --title "kiln-init $VERSION" --notes "The static kiln-init binaries that kiln $VERSION pins."
+            --title "kiln-init $VERSION" --notes "The static kiln-init binaries that kiln pins, for x86_64 and aarch64."
       - run: scripts/init-pins.sh "$VERSION" dist | tee -a "$GITHUB_STEP_SUMMARY"
