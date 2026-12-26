@@ -80,6 +80,7 @@ A copy has the source's processes, memory and files as they were at that instant
 - **What can't be snapshot:** a run with `-i`, `-t` or `--persist`, one with an `exec` in progress, one whose command has not started or is ending, and one whose `kiln-init` is too old (0.1.0 is: until a newer one is released and pinned, build it and pass `--init`, as above).
 - **What a restore needs:** the same VMM and VMM version, the same architecture and CPU model, and the image's layers in the store. A snapshot does not keep its layers from `kiln gc`: keep the image tagged, or pull it again. An init layer from `--init` has no tag and can't be pulled, so after a `kiln gc` such a snapshot can't be restored.
 - **A lazily pulled snapshot** (`kiln snapshot pull --lazy`) is restored by its name in the store, and fetches the memory it touches.
+- **Where it is written:** the VMM writes the guest's memory into the store (`KILN_HOME`) first. Keep the store on disk: in a tmpfs, that memory counts against the VMM's own limit, and a snapshot can kill the run.
 - **Cost:** on Firecracker, copies share the memory they don't change; Cloud Hypervisor reads all of it for each. The disk is copied, at no cost on a filesystem with reflinks (XFS, btrfs). `kiln fork` makes at most 64 copies, and if one does not come up it stops the others and fails.
 
 The design is in [the spec](superpowers/specs/2026-12-25-agent-sandbox-design.md), the protocol in [format.md](format.md#session).

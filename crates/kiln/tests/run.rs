@@ -110,6 +110,12 @@ fn fixture_on_disk() -> Option<Fixture> {
     fixture_in(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(), Turn::alone)
 }
 
+/// Like [`fixture`], with the store on disk for snapshots. The VMM writes the guest's memory
+/// there, and in a tmpfs that counts against the VMM's own memory limit.
+fn fixture_for_snapshots() -> Option<Fixture> {
+    fixture_in(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap(), Turn::shared)
+}
+
 fn fixture_in(home: tempfile::TempDir, turn: fn() -> Turn) -> Option<Fixture> {
     let env = env()?;
     let _turn = turn();
@@ -1671,7 +1677,7 @@ fn background_runs_are_driven_by_name(vmm: &'static str) {
 /// §3 to §5: the source goes on without a gap, and so does the restored run, from where the
 /// snapshot was taken, with its disk and memory but an identity of its own.
 fn a_snapshot_is_restored_as_another_run(vmm: &'static str) {
-    let Some(f) = fixture() else { return };
+    let Some(f) = fixture_for_snapshots() else { return };
     let b = Background::new(&f, vmm, "snap");
     let source = b.start("source", &[], COUNT);
     b.sh(&source, "echo saved > /tmp/saved");
@@ -1775,7 +1781,7 @@ fn a_snapshot_is_restored_as_another_run(vmm: &'static str) {
 
 /// §5: two copies, apart from each other and from the source.
 fn a_fork_is_two_runs_of_their_own(vmm: &'static str) {
-    let Some(f) = fixture() else { return };
+    let Some(f) = fixture_for_snapshots() else { return };
     let b = Background::new(&f, vmm, "fork");
     let source = b.start("source", &[], COUNT);
     b.counted(&source, 5);
@@ -1820,7 +1826,7 @@ fn a_fork_is_two_runs_of_their_own(vmm: &'static str) {
 /// The restored guest is reached through a tap it has never seen, on the port this restore
 /// publishes, and its policy is this restore's.
 fn a_restored_run_has_a_network(vmm: &'static str) {
-    let Some(f) = fixture() else { return };
+    let Some(f) = fixture_for_snapshots() else { return };
     if !net_enabled() {
         return;
     }
