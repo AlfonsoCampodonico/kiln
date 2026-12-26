@@ -76,8 +76,8 @@ pub const KERNEL_VERSION: &str = "6.18.54";
 pub const KERNEL_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/vmkit-kernels/base";
 /// Where kiln publishes `kiln-init` (`.github/workflows/kiln-init.yml`).
 pub const INIT_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/kiln-init";
-/// The `kiln-init` this build boots: the one released with it.
-pub const INIT_VERSION: &str = "0.1.0";
+/// The `kiln-init` this build boots.
+pub const INIT_VERSION: &str = "0.2.0";
 /// The profile of kernels the user supplies (`--kernel`); never pinned.
 pub const CUSTOM_PROFILE: &str = "custom";
 
@@ -112,20 +112,20 @@ pub const PINS: &[Pin] = &[
     Pin {
         kind: ArtifactKind::Init,
         name: "kiln-init",
-        version: "0.1.0",
+        version: "0.2.0",
         arch: "arm64",
         repository: INIT_REPOSITORY,
-        digest: "sha256:1afd97221a03b4f07c68cea4dfca9f674c6731b2421900d866622c871a16767f",
-        size: 1809408,
+        digest: "sha256:4bb1a78ff9587a7969f4404f26b43a0e46f5bf76e873f25879c170a024963a31",
+        size: 2154728,
     },
     Pin {
         kind: ArtifactKind::Init,
         name: "kiln-init",
-        version: "0.1.0",
+        version: "0.2.0",
         arch: "amd64",
         repository: INIT_REPOSITORY,
-        digest: "sha256:d487d4e626c4fbbdaa8b164f464e822cc915668f7a045d0ebf5639d972c2ade4",
-        size: 1768512,
+        digest: "sha256:c4e12a2e72c05ab98fdb3658b5d46169d4cff8700c133219a1420ea1afb8af23",
+        size: 2091920,
     },
 ];
 

@@ -18,8 +18,8 @@ kiln is at milestone M3b. kiln itself has no releases yet; build it from source.
 | `kiln run` on macOS | Through the Lima VM in `lima/kiln.yaml` (Apple M3 or later, macOS 15 or later) |
 | Networking (`--net`, `--egress`, `-p`) and persistent disks (`--persist`) | Works |
 | Pinned kernel | vmkit's `base` 6.18.54 for arm64 and amd64, added by `kiln convert` |
-| Pinned kiln-init | 0.1.0 for arm64 and amd64, fetched by digest |
-| A containerd shim (`containerd-shim-kiln-v1`, RuntimeClass `kiln`) | v1: one container VM per pod at a time on the pod IP, logs, exit codes and stop; no exec or volumes yet ([kubernetes.md](docs/kubernetes.md)) |
+| Pinned kiln-init | 0.2.0 for arm64 and amd64, fetched by digest |
+| A containerd shim (`containerd-shim-kiln-v1`, RuntimeClass `kiln`) | Whole pods in one VM each: sidecars, volumes, exec, stats and in-place resize ([kubernetes.md](docs/kubernetes.md)) |
 | `kiln build` | Builds a Dockerfile with potter, BuildKit, Podman or Buildah ([building.md](docs/building.md)) |
 
 ## Quick start

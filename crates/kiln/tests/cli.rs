@@ -806,7 +806,7 @@ fn pinned_boot_layers_are_fetched_from_the_registry() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "boot:       kernel base 6.18.54, kiln-init 0.1.0",
+            "boot:       kernel base 6.18.54, kiln-init 0.2.0",
         ));
     let pins = [
         kiln_image::artifacts::kernel_pin("base", "6.18.54", "arm64").unwrap(),

@@ -33,8 +33,12 @@ fn kind(backend: Backend) -> VmmKind {
 
 /// A build VM over `layers` with one cache disk at `/root/.cache`.
 fn spec(c: &Case, backend: Backend, layers: Vec<PathBuf>, root: usize) -> BuildSpec {
+    spec_in(c.dir.path(), backend, layers, root)
+}
+
+/// [`spec`] with its output and cache disks in `dir`.
+fn spec_in(dir: &Path, backend: Backend, layers: Vec<PathBuf>, root: usize) -> BuildSpec {
     let env = support::env().unwrap();
-    let dir = c.dir.path();
     let output = dir.join("output.img");
     std::fs::File::create(&output).unwrap().set_len(OUTPUT).unwrap();
     let cache = dir.join("cache.img");
@@ -596,9 +600,13 @@ fn warm(spec: &BuildSpec) -> (WarmSpec, WarmBuild) {
 /// A VM that booted before its disks were known runs a build as one booted for it: its root, a
 /// layer stacked later, a cache disk (the caller's own file, not a copy), a secret, the diffs.
 fn a_warm_vm_takes_a_build_it_did_not_boot_with(backend: Backend) {
-    let Some(c) = Case::new(backend) else { return };
+    if support::env().is_none() {
+        return;
+    }
     let f = fixtures();
-    let spec = spec(&c, backend, vec![f.base[0].clone(), f.stack[3].clone()], 1);
+    // A warm VM takes only disks on the store's filesystem, which `/tmp` may not be.
+    let disks = tempfile::tempdir_in(&f.dir).unwrap();
+    let spec = spec_in(disks.path(), backend, vec![f.base[0].clone(), f.stack[3].clone()], 1);
     let (warm, build) = warm(&spec);
     if backend == Backend::CloudHypervisor {
         let err = WarmVm::boot(&store(), &warm).err().expect("no swapping").to_string();
