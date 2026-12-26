@@ -81,6 +81,7 @@ fn a_snapshot_pulled_lazily_restores_from_the_registry() {
         vsock: Some(VsockSpec { guest_cid: 3 }),
         net: None,
         tap: None,
+        swap_dir: None,
         console_log: run.path().join("console.log"),
         run_dir: run.path().to_path_buf(),
         scratch_dir: None,

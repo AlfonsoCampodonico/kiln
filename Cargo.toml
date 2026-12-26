@@ -7,9 +7,9 @@ members = ["crates/*"]
 # main after TapAttach (vmkit PR #13, kiln's containerd shim), guest IPv6 egress (vmkit PR #12)
 # snapshot, restore and lazy restore (vmkit PR #11), and dropping invalid packets from pasta,
 # which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18), and memory hotplug,
-# which resizes a pod's VM (vmkit PR #22).
+# which resizes a pod's VM (vmkit PR #22), and swapping a running VM's disks (vmkit PR #21, warm build VMs).
 [workspace.dependencies]
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "cdd6a0ca29b9cbc0809072f9959b87171d3dec60" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "81b180d9574a4880955f4dea0a7ca783601522da" }
 
 [workspace.package]
 edition = "2024"
