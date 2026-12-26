@@ -77,7 +77,7 @@ pub const KERNEL_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/vmkit-kernels/ba
 /// Where kiln publishes `kiln-init` (`.github/workflows/kiln-init.yml`).
 pub const INIT_REPOSITORY: &str = "ghcr.io/alfonsocampodonico/kiln-init";
 /// The `kiln-init` this build boots: the one released with it.
-pub const INIT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const INIT_VERSION: &str = "0.1.0";
 /// The profile of kernels the user supplies (`--kernel`); never pinned.
 pub const CUSTOM_PROFILE: &str = "custom";
 

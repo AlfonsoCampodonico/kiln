@@ -35,14 +35,15 @@ The binary is `target/<target>/release/kiln-init`; pass it to `kiln run --init P
 
 ### Releasing kiln-init
 
-`kiln run` boots the `kiln-init` whose digest is compiled in, so a release takes two pull requests' worth of steps:
+`kiln run` boots the `kiln-init` whose digest is compiled in, so a release takes two pull requests: one that bumps `kiln-init`'s version, and one that pins the release. `main` boots the previous release in between.
 
-1. Boot-test the aarch64 binary in Lima (`scripts/boot-tests.sh`, below): hosted arm64 runners have no KVM. The workflow boot-tests x86_64 itself.
-2. Run the `kiln-init` workflow on `main` with `publish` set (`gh workflow run kiln-init.yml --ref main -f publish=true`). It publishes `kiln-init-<version>` as a GitHub release and at `ghcr.io/alfonsocampodonico/kiln-init`, where the version is kiln-image's.
-3. The first time only: make the `kiln-init` package public on ghcr.io, since `kiln` fetches it anonymously.
-4. Commit the entries the workflow prints to `PINS` in `crates/kiln-image/src/artifacts.rs`.
+1. Bump the version in `crates/kiln-init/Cargo.toml` and merge it.
+2. Boot-test the aarch64 binary in Lima (`scripts/boot-tests.sh`, below): hosted arm64 runners have no KVM. The workflow boot-tests x86_64 itself.
+3. Run the `kiln-init` workflow on `main` with `publish` set (`gh workflow run kiln-init.yml --ref main -f publish=true`). It publishes `kiln-init-<version>` as a GitHub release and at `ghcr.io/alfonsocampodonico/kiln-init`, where the version is `kiln-init`'s.
+4. The first time only: make the `kiln-init` package public on ghcr.io, since `kiln` fetches it anonymously.
+5. Commit the entries the workflow prints to `PINS`, and the version to `INIT_VERSION`, in `crates/kiln-image/src/artifacts.rs`.
 
-Once a version is pinned, a change to `kiln-init` needs a new version: bump the crates, or `kiln run` keeps booting the released one.
+Once a version is pinned, a change to `kiln-init` needs a new version: bump `kiln-init`, or `kiln run` keeps booting the released one.
 
 ## Boot tests
 
