@@ -20,7 +20,7 @@ kiln is at milestone M3b. kiln itself has no releases yet; build it from source.
 | Pinned kernel | vmkit's `base` 6.18.54 for arm64 and amd64, added by `kiln convert` |
 | Pinned kiln-init | 0.1.0 for arm64 and amd64, fetched by digest |
 | A containerd shim (`containerd-shim-kiln-v1`, RuntimeClass `kiln`) | v1: one container VM per pod at a time on the pod IP, logs, exit codes and stop; no exec or volumes yet ([kubernetes.md](docs/kubernetes.md)) |
-| `kiln build`, services in kiln-init | Designed in the [spec](docs/superpowers/specs/2026-09-30-kiln-design.md), not implemented |
+| `kiln build` | Builds a Dockerfile with potter, BuildKit, Podman or Buildah ([building.md](docs/building.md)) |
 
 ## Quick start
 
@@ -40,6 +40,12 @@ kiln convert --platform linux/arm64 --tag php:8.4-cli php.tar
 
 kiln ls
 kiln gc
+```
+
+Or build a Dockerfile, with whichever of [potter](https://github.com/AlfonsoCampodonico/potter), BuildKit, Podman or Buildah is installed (see [docs/building.md](docs/building.md)):
+
+```bash
+kiln build -t app:1 .
 ```
 
 Run one (Linux with KVM, Firecracker and vmkit's `vmkit-sandbox` helper installed; see [docs/running.md](docs/running.md)).
@@ -176,6 +182,11 @@ How the commands move images between registries, local sources, stores and micro
 | `kiln gc` | Removes blobs and cache entries no tag reaches. Pinned kernels and kiln-init stay, so cached runs keep working offline. Each image's source manifest and config stay too; for images converted with `--base`, so do the source tars of the app half (not the base's), which `kiln rebase` re-derives from, and the base's manifest. |
 | `kiln rebase OLD NEW IMAGE --tag NAME` | Swaps an image's base layers for a patched base without rebuilding, or refuses with the reason. |
 | `kiln run [OPTIONS] IMAGE [CMD...]` | Boots an image in a microVM and runs its command. See [docs/running.md](docs/running.md). |
+| `kiln run -d [--name NAME] IMAGE` | The same in the background; prints the run's name. |
+| `kiln ps`, `exec`, `logs`, `stop` | List live runs, run a command in one, read a background run's output, stop one. |
+| `kiln snapshot create RUN DIR` | Writes a live run's memory and disk to a directory; the run goes on. |
+| `kiln restore DIR\|NAME` | Starts a snapshot's guest where it stood, as a new run. |
+| `kiln fork RUN [-n N]` | Copies a live run; each copy starts where the run stands. See [docs/running.md](docs/running.md#sandboxes-snapshot-restore-and-fork). |
 | `kiln bench LAYOUT` | Measures cold, warm and changed-top-layer conversions of a local OCI layout and prints JSON. |
 
 Global: `--store DIR` (or `$KILN_HOME`) selects the store; the default is `~/.local/share/kiln`. `inspect`, `push` and `run` also find an image by its normalised reference (`kiln inspect php:8.4-cli`) or by digest.
@@ -248,6 +259,7 @@ tools/oracle/       Go helper wrapping containerd's layer applier, for the oracl
 - [docs/README.md](docs/README.md): index of everything under `docs/`.
 - [docs/format.md](docs/format.md): the normative image format, erofs profile, guest and control protocol.
 - [docs/running.md](docs/running.md): `kiln run`, networking, persistent disks, what boots, the Lima VM.
+- [docs/building.md](docs/building.md): `kiln build`, choosing a builder, and the contract with potter.
 - [docs/registries.md](docs/registries.md): registry access, credentials and address rules.
 - [docs/testing.md](docs/testing.md): test tiers, building kiln-init, the boot suite.
 - [docs/superpowers/specs/2026-09-30-kiln-design.md](docs/superpowers/specs/2026-09-30-kiln-design.md): the design, including the threat model and planned milestones.

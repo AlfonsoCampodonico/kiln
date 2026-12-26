@@ -83,6 +83,7 @@ fn a_snapshot_pulled_lazily_restores_from_the_registry() {
         swap_dir: None,
         console_log: run.path().join("console.log"),
         run_dir: run.path().to_path_buf(),
+        scratch_dir: None,
     };
     let mut vm = vmm.create(&spec).unwrap();
     vm.start().unwrap();
@@ -105,7 +106,7 @@ fn a_snapshot_pulled_lazily_restores_from_the_registry() {
     let (_t, there) = common::store();
     let pulled = pull(&there, &client(), &reference, "vm", Fetch::Lazy).unwrap();
     let lazy_dir = run.path().join("lazy");
-    write_lazy(&pulled.loaded, &lazy_dir).unwrap();
+    write_lazy(&there, &pulled.loaded, &lazy_dir).unwrap();
     assert_eq!(
         there.list_blobs().unwrap().len(),
         2,

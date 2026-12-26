@@ -120,6 +120,52 @@ jobs:
           name: boot-x86_64-logs
           path: ${{ runner.temp }}/kiln-logs
           if-no-files-found: ignore
+  # kiln build with every builder (spec §6, §11.4), and each image booted: potter in microVMs,
+  # buildx, buildctl, Podman and Buildah (the last two come with the runner image).
+  builders:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      POTTER_REV: 2466b061ddc4b35a147c3812d0dac4c3f1d0dca5
+      # Docker Hub limits pulls per address, and public.ecr.aws often answers 429 to runners.
+      KILN_TEST_BUILD_BASE: mirror.gcr.io/library/alpine:3
+      KILN_TEST_BUILD_RUN: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Allow KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - run: sudo apt-get update && sudo apt-get install -y uidmap passt nftables jq
+      - name: vmkit's VMMs, and its sandbox helper with the AppArmor profile
+        run: |
+          vmkit=$(dirname "$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "vmkit") | .manifest_path')")
+          "$vmkit/scripts/install-vmms.sh" "$HOME/.local/bin"
+          cargo build --locked --manifest-path "$vmkit/Cargo.toml" --bin vmkit-sandbox --target-dir target
+          "$vmkit/scripts/install-apparmor.sh" "$PWD/target/debug/vmkit-sandbox"
+          echo "VMKIT_SANDBOX=$PWD/target/debug/vmkit-sandbox" >> "$GITHUB_ENV"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        id: potter
+        with:
+          path: ~/potter/bin
+          key: potter-${{ runner.os }}-${{ env.POTTER_REV }}
+      - name: Build potter (cached per revision)
+        if: steps.potter.outputs.cache-hit != 'true'
+        run: cargo install --locked --debug --git https://github.com/AlfonsoCampodonico/potter --rev "$POTTER_REV" --root ~/potter potter
+      - name: A buildx builder that exports OCI, and a buildctl with its own BuildKit
+        run: |
+          docker buildx create --name kiln --driver docker-container --use
+          docker run -d --name buildkitd --privileged -p 127.0.0.1:1234:1234 moby/buildkit:v0.35.2 --addr tcp://0.0.0.0:1234
+          docker cp buildkitd:/usr/bin/buildctl "$HOME/.local/bin/buildctl"
+      - name: potter, buildx, Podman and Buildah
+        run: |
+          export PATH="$HOME/potter/bin:$PATH"
+          KILN_TEST_BUILDERS=potter,buildkit,podman,buildah cargo test -p kiln --test build -- --nocapture real_builders
+      - name: buildctl
+        run: BUILDKIT_HOST=tcp://127.0.0.1:1234 KILN_TEST_BUILDERS=buildkit cargo test -p kiln --test build -- --nocapture real_builders
   registries:
     runs-on: ubuntu-24.04
     permissions:

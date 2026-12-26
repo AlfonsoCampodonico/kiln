@@ -15,6 +15,18 @@ use crate::{human_size, plural, reference_tag, registry};
 
 #[derive(Subcommand)]
 pub enum SnapshotCmd {
+    /// Snapshot a live run into DIR (created if missing, else it must be empty); the run
+    /// goes on. It holds all of the guest's memory, environment and disk.
+    Create {
+        /// End the run instead of letting it go on.
+        #[arg(long)]
+        stop: bool,
+        #[arg(long)]
+        json: bool,
+        /// The run's name or id.
+        run: String,
+        dir: PathBuf,
+    },
     /// Chunk a vmkit snapshot bundle into the store, tag it as REF, and push it.
     /// A name or digest already in the store is pushed as it is.
     Push {
@@ -145,6 +157,10 @@ fn inspect(loaded: &Loaded, as_json: bool) -> Result<()> {
 
 pub fn run(store: Store, cmd: &SnapshotCmd) -> Result<()> {
     match cmd {
+        #[cfg(target_os = "linux")]
+        SnapshotCmd::Create { stop, json, run, dir } => crate::sandbox_cmd::create(run, dir, *stop, *json)?,
+        #[cfg(not(target_os = "linux"))]
+        SnapshotCmd::Create { .. } => return Err(crate::needs_linux()),
         SnapshotCmd::Push {
             source,
             reference,
@@ -192,7 +208,7 @@ pub fn run(store: Store, cmd: &SnapshotCmd) -> Result<()> {
             let fetch = if *lazy { Fetch::Lazy } else { Fetch::Eager };
             let pulled = pull(&store, &client, &r, &tag, fetch)?;
             if *lazy {
-                write_lazy(&pulled.loaded, dir)?;
+                write_lazy(&store, &pulled.loaded, dir)?;
             } else {
                 assemble(&store, &pulled.loaded, dir)?;
             }

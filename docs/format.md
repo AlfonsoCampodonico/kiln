@@ -1,6 +1,6 @@
 # kiln formats
 
-This document is normative. It defines the **kiln image** (schema versions 1 and 2, provisional until M3 adds kernel and init layers), the **kiln snapshot** (schema version 1) and its lazy index, the **erofs profile** (format version 1), the **guest** that `kiln-init` sets up (devices, init layer, scratch disk, boot sequence) and the **control protocol** (versions 1 to 3) between `kiln-init` and the host.
+This document is normative. It defines the **kiln image** (schema versions 1 and 2, provisional until M3 adds kernel and init layers), the **kiln snapshot** (schema version 1) and its lazy index, the **erofs profile** (format version 1), the **guest** that `kiln-init` sets up (devices, init layer, scratch disk, boot sequence) and the **control protocol** (versions 1 to 4) between `kiln-init` and the host.
 
 ## kiln image, schema versions 1 and 2
 
@@ -143,7 +143,7 @@ A pulled snapshot is hostile input. Every bound is a typed error that names its 
    - each file has `ceil(size / chunkSize)` chunks;
    - every non-null chunk is a layer whose size is the length the chunk covers;
    - every layer is a chunk, listed once and used by some file.
-3. Only then fetches chunks, each verified against its digest and size before it enters the store (an eager pull), or none (a lazy pull).
+3. Only then fetches chunks, each verified against its digest and size before it enters the store (an eager pull), or only those of `kiln.json` (a lazy pull).
 4. Only then tags the snapshot.
 
 The VMM state files inside a snapshot remain untrusted input to the VMM after these checks. vmkit checks the bundle fully again at restore and runs the VMM in its sandbox; the artifact format does not make the VMM state safe.
@@ -151,7 +151,7 @@ The VMM state files inside a snapshot remain untrusted input to the VMM after th
 ### Writing a bundle back
 
 - **Eager pull:** every file is created at its full size and only its non-null chunks are written, so zero chunks stay holes; `bundle.json` (pretty-printed, keys sorted) is written last, so a pull that fails part-way never leaves a directory that looks like a whole bundle.
-- **Lazy pull:** only `bundle.json` and the chunk index `lazy.json` are written.
+- **Lazy pull:** only `bundle.json`, `kiln.json` if the snapshot has one, and the chunk index `lazy.json` are written.
 
 The destination must be missing or an empty directory.
 
@@ -165,6 +165,8 @@ Canonical JSON with snake_case keys, as in `bundle.json`. `files` maps each file
 ### The vmkit bundle (informative)
 
 vmkit (bundle format 1) defines the bundle; this summary is informative, and vmkit's own documentation is normative. A bundle directory holds `bundle.json`, the VMM's files (`vmstate` and `memory` for Firecracker; `config.json`, `state.json` and `memory-ranges` for Cloud Hypervisor), and `disk-<n>` for every captured writable disk (sparse). `bundle.json` records `version`, `arch`, `vcpus`, `memory_mib`, `vmm` (`name`, `version`), the `files` and their roles, the `disks` (size, read-only, captured), `net` and `vsock`. Snapshots are not portable across VMMs, VMM versions, architectures or CPU models: vmkit refuses to restore a bundle whose VMM, version or architecture differs from the host's.
+
+A bundle that `kiln snapshot create` wrote has one more file, `kiln.json`, which vmkit ignores (see [below](#kilnjson)).
 
 When chunking a bundle, kiln opens `bundle.json` (at most 64 KiB) and every file with `O_NOFOLLOW` and requires regular files; anything else in the directory (a subdirectory, a symlink, a FIFO, an invalid name) is an error. The VMM wrote those files and may have planted links to host files, and whatever kiln reads may be pushed.
 
@@ -371,9 +373,24 @@ Growing online to 64 GiB works on Firecracker. On Cloud Hypervisor 53 the resize
 
 **Failure:** a failing stage prints `kiln-init: <stage name>: <error>` on the console, sends `InitFailed` when the control connection is up, sends SIGKILL to every other process, waits for the host to close its side of the control connection (below) when `InitFailed` went out, and ends the VM with `Config.exitMethod`, or with a reboot before `Config` arrived. A panic does the same. A protocol error from the host, a second `Config`, or the host closing the control connection, is a failure too: it is detected by a reader thread once `Config` has arrived and acted on when init enters its next stage (and at the end of stage 6, before `Running`), or at once during stage 7; the failure names it rather than a send that failed because of it.
 
+### `kiln.json`
+
+What `kiln restore` needs to run a snapshot's guest again: strict JSON of at most 4 MiB, camelCase keys, unknown fields rejected.
+
+| Field | Meaning |
+|---|---|
+| `version` | 1. Read first: another version is refused. |
+| `protocol` | The control protocol version the guest speaks, at least 4. |
+| `image`, `manifest`, `arch` | The image as the run named it (for messages), its platform manifest's digest, and `arm64` or `amd64`. |
+| `init`, `layers` | The digests of the init layer and of the app layers, in disk order. These disks are not in the bundle: a restore takes them from the store and refuses if one is missing. |
+| `config` | The `Config` the guest was started with, validated as a new one is. |
+| `net` | `{"egress": "restricted", "allow": ["10.0.0.0/8"]}`: the network policy the run had, present exactly when it had a network. For information: it never decides a restored run's policy. |
+
+It is untrusted, like the rest of the bundle, and names no host path. In the snapshot artifact it is a file as any other, except that a lazy pull fetches it and writes it to the directory, and leaves it out of `lazy.json`.
+
 ## Control protocol
 
-This section defines versions 1 to 3. Version 2 adds `Config.services`, `Config.readyTimeoutMs` and `Exited.service`, and widens `Config.shutdownGraceSecs` to the stop that follows a process's exit, and nothing else; version 3 adds build mode (`Config.mode`, `Config.disks`, `Config.sourceDateEpoch`, `RunStep`, `Finish`, `StepExited`, `StepSealed`, below) and nothing else; a version adds message types, optional fields and values, and never changes what an earlier version defines (spec §9.8).
+This section defines versions 1 to 4. Version 2 adds `Config.services`, `Config.readyTimeoutMs` and `Exited.service`, and widens `Config.shutdownGraceSecs` to the stop that follows a process's exit, and nothing else; version 3 adds build mode (`Config.mode`, `Config.disks`, `Config.sourceDateEpoch`, `RunStep`, `Finish`, `StepExited`, `StepSealed`, below) and nothing else; version 4 adds suspending the guest for a snapshot (`Suspend`, `Suspended`, `Reconnect`, `Resume`, below) and nothing else; a version adds message types, optional fields and values, and never changes what an earlier version defines (spec §9.8).
 
 Version 1 was frozen at the first `kiln-init` release. It includes what the kiln-shim exec and volumes work added before any release (spec §9.8): the exec message types 10 to 16, vsock port 1029, `Config.volumes` and `Config.podDisk`, and `Config.network.search`, `options` and `ipv6`. Those are specified for now by `docs/superpowers/specs/2026-10-30-kiln-shim-exec-volumes-design.md` (and the IPv6 design, `docs/superpowers/specs/2026-10-21-guest-ipv6.md`), not in the tables below.
 
@@ -399,7 +416,7 @@ A frame is a `u32` little-endian length, then a `u8` message type, then the payl
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
-| 1 | `Hello` | guest → host | `{"protocol": 3}`: the highest protocol version the guest implements, at least 1. |
+| 1 | `Hello` | guest → host | `{"protocol": 4}`: the highest protocol version the guest implements, at least 1. |
 | 2 | `Config` | host → guest | The run's configuration (below). |
 | 3 | `Stage` | guest → host | `{"n": 3}`: init entered stage `n` (1–7). Sent for stages 3 to 7; stages 1 and 2 precede it. |
 | 4 | `Running` | guest → host | `{}`: the main process started (after every service was ready). |
@@ -412,8 +429,12 @@ A frame is a `u32` little-endian length, then a `u8` message type, then the payl
 | 18 | `Finish` | host → guest | Version 3, build mode: `{}`; the build is over, sync and end the VM. |
 | 19 | `StepExited` | guest → host | Version 3, build mode: `{"id": 1, "code": 0}` or `{"id": 1, "signal": 9}`: the step's command ended (exactly one of `code` 0–255 and `signal` 1–64) and its output reached EOF. |
 | 20 | `StepSealed` | guest → host | Version 3, build mode: `{"id": 1, "offset": 0, "len": 8192, "sha256": "<64 lowercase hex>", "entries": 5}` (below). |
+| 26 | `Suspend` | host → guest | Version 4: `{}`; close every connection, a snapshot may follow, then connect again (below). |
+| 27 | `Suspended` | guest → host | Version 4: `{}`; the guest's output is parked. The last message on its connection. |
+| 28 | `Reconnect` | guest → host | Version 4: `{"protocol": 4}`: the first message on a new control connection after `Suspended`. |
+| 29 | `Resume` | host → guest | Version 4: the answer to `Reconnect`: `{"hostname": "…", "unixSecs": 1766678400, "unixNanos": 0, "entropy": "<base64>"}`. `hostname` as in `Config`; `unixSecs` at most 9000000000 and `unixNanos` below 1000000000, the wall clock; `entropy` exactly 64 random bytes. |
 
-Types 10 to 16 are version 1's exec and file messages (above). Build mode's types follow them.
+Types 10 to 16 are version 1's exec and file messages (above). Build mode's types follow them. Types 21 to 25 are reserved.
 
 `Config` (camelCase keys; optional fields are omitted when unset, and a reader also accepts `null` for them):
 
@@ -444,7 +465,7 @@ The whole `Config` is one frame, and a frame is at most 65536 bytes including th
 
 1. The guest connects port 1024 and sends `Hello`. The host answers the first `Hello` with `Config`, once per VM.
    - **Versions.**
-     - A host supports every version from 1 to its own (3). A `Hello` naming a higher version is a violation, so a version 1 host refuses a version 2 `kiln-init`. That is by design: `kiln run` is to boot the `kiln-init` pinned to it (spec §8.1), the two shipping together. Until kiln pins a released `kiln-init`, every run names one with `--init`, so mixed versions are expected, and this gate handles them.
+     - A host supports every version from 1 to its own (4). A `Hello` naming a higher version is a violation, so a version 1 host refuses a version 2 `kiln-init`. That is by design: `kiln run` is to boot the `kiln-init` pinned to it (spec §8.1), the two shipping together. Until kiln pins a released `kiln-init`, every run names one with `--init`, so mixed versions are expected, and this gate handles them.
      - The host sends only what the guest's version defines. When the run has services (they need version 2) and the guest speaks version 1, or the VM is a build VM (version 3) and the guest speaks an earlier version, the host sends no `Config`, kills the VM and reports 125 with an error naming the version required. The exec and volume additions of version 1 are not gated on the guest's version.
      - A guest may use only what its version defines: `Exited.service` from a version 1 guest, or naming a service the run does not have, is a violation.
      - The guest decodes strictly, so a version 1 `kiln-init` refuses a version 2 field (`InitFailed` at stage 2).
@@ -452,6 +473,15 @@ The whole `Config` is one frame, and a frame is at most 65536 bytes including th
 2. The guest sends `Stage` for stages 3 to 7, `Running` once the main process has started, then `Exited`, or `InitFailed` at any point. The host sends `Shutdown`, `Signal` and `WindowSize` at any time after `Config`.
 
 The host checks the order of the guest's messages: `Stage` numbers strictly increase (gaps allowed) and only stages 3 to 6 come before `Running`; `Running` comes once, at stage 6; `Stage 7` comes only after `Running`; `Exited` only at stage 7; `InitFailed` once, anywhere after `Hello`, naming a stage no earlier than the last one reported (`Running` counts as stage 7). Nothing may follow `Exited`; anything after `InitFailed` is ignored, so the failure is what is reported.
+
+**Suspend and resume (version 4, run mode).** A restored VM's vsock connections are dead, and one of the VMMs never tells the guest. So the guest closes them before a snapshot, and the source and every copy resume in the same way:
+1. The host may send `Suspend` after `Running`, when no exec runs, the run has neither `interactive` nor `tty`, and the guest speaks version 4 or later. It first stops accepting connections on every port.
+2. The guest stops reading the main process's output, keeps what it has read and not sent, and closes the stream connections. It sends `Suspended` and closes the control connection. Its processes go on; one that writes much blocks on a full pipe, and loses nothing.
+3. The host reads its streams to EOF, takes the snapshot (or fails to), and accepts connections again. In a VM restored from the snapshot, the host starts here.
+4. The guest connects to port 1024 and sends `Reconnect`. It has been trying since it closed the connection, and starts over whenever a connect, a write or a read fails, or no `Resume` arrives within 5 s. So the host accepts several control connections here, of which the newest counts; an older one is closed.
+5. The host answers `Resume`. The guest adds the entropy to the kernel's pool and has it reseeded, sets the wall clock and the hostname (with `/etc/hostname` and `/etc/hosts`, unless something in the guest changed them), and sends `Running` again. Then it connects its output streams again, which continue where they stopped. In a restored VM `Hello`, `Config` and `Stage 3` to `6` are never sent.
+
+`Suspended`, `Reconnect` and this second `Running` are violations anywhere else. A main process that ends meanwhile is reported as usual, with `Stage 7` and `Exited`, after `Running`. The host gives up on a guest that does not answer `Suspend` within 10 s (the snapshot fails and the run goes on), and kills the VM when the guest is not back within the boot timeout.
 
 **Closing after the final message.** A guest's write only queues the bytes in its kernel, and the VMM moves them to the host later: a VM that ends right after `Exited` or `InitFailed` can take the message with it, and the host then sees the connection close without it. So the host shuts down its writing side of port 1024 once it has read the guest's final message (`Exited` or `InitFailed`, in run and build mode), and keeps reading to EOF; the guest, after sending its final message, waits until it sees that close, for at most 2 s (well under the host's 10 s end bound), before it ends the VM. The close guarantees delivery of the final message on port 1024 only: output-stream bytes (ports 1026 to 1028) sent before it may still sit in the VMM's per-connection buffers when the VM ends. That is no regression: they could be lost the same way before the close was added. A host that does not close (an older one) costs the guest those 2 s; a guest that does not wait (an older one) ignores the close. The guest's "host closed port 1024" failure applies only before its final message.
 

@@ -88,6 +88,8 @@ pub struct Prepared {
     pub custom_kernel: Option<PathBuf>,
     /// The init layer (an erofs image).
     pub init: InitLayer,
+    /// The init layer's digest.
+    pub init_digest: Digest,
     /// Set when kiln-init is not the pinned one (recorded in `run.json`).
     pub custom_init: Option<PathBuf>,
     /// One-line warnings for the user.
@@ -345,6 +347,7 @@ pub fn prepare(
         kernel,
         custom_kernel,
         init,
+        init_digest,
         custom_init,
         warnings,
     })

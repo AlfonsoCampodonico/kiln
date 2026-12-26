@@ -342,7 +342,7 @@ fn no_nul(name: &'static str, what: &str, s: &str) -> Result<()> {
     Ok(())
 }
 
-fn valid_hostname(h: &str) -> bool {
+pub(crate) fn valid_hostname(h: &str) -> bool {
     (1..=64).contains(&h.len())
         && h.as_bytes()[0].is_ascii_alphanumeric()
         && h.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')

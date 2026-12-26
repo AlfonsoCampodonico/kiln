@@ -9,7 +9,7 @@ members = ["crates/*"]
 # which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18), and swapping a running
 # VM's disks (vmkit PR #21, warm build VMs).
 [workspace.dependencies]
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "aca11b72b687d3061c843476b156f7db24058929" }
 
 [workspace.package]
 edition = "2024"

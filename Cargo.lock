@@ -1462,8 +1462,10 @@ dependencies = [
  "rlimit",
  "rustix 1.1.5",
  "serde_json",
+ "signal-hook 0.4.5",
  "tar",
  "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3184,7 +3186,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vmkit"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e#c196f908df0bb3edfb7caf4e75f0a99ccc9cee8e"
+source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=aca11b72b687d3061c843476b156f7db24058929#aca11b72b687d3061c843476b156f7db24058929"
 dependencies = [
  "libc",
  "rustix 1.1.5",
@@ -3350,7 +3352,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
