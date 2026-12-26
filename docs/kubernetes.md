@@ -55,7 +55,7 @@ containerd gets each container's CPU, memory and PIDs from inside the guest. kub
 - Firecracker or Cloud Hypervisor, and vmkit's `vmkit-sandbox` helper, set up for that user as vmkit's README describes (including the AppArmor profile on Ubuntu).
 - containerd 2.2 or later (the erofs snapshotter and its mount manager), with `mkfs.erofs` from erofs-utils 1.8 or later. The snapshotter loads only where the host kernel has erofs (`modprobe erofs`, and `erofs` in `/etc/modules-load.d/` to keep it), although the shim never mounts the layers on the host.
 - `ip` and `tc` (iproute2), and a kernel with `cls_flower`, `cls_matchall` and `act_mirred` (every mainstream distribution kernel has them).
-- A kiln kernel (vmkit's `base` profile) and a static `kiln-init` ([testing.md](testing.md#building-kiln-init)).
+- A kiln kernel (vmkit's `base` profile) and a static `kiln-init`, 0.2.0 or later: the binary for the node's architecture from [the release](https://github.com/AlfonsoCampodonico/kiln/releases/tag/kiln-init-0.2.0), or one you built ([testing.md](testing.md#building-kiln-init)).
 
 ## Install
 
