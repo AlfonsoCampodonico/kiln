@@ -77,6 +77,7 @@ fn a_snapshot_pulled_lazily_restores_from_the_registry() {
         }],
         vcpus: 1,
         memory_mib: 256,
+        hotplug_memory_mib: 0,
         vsock: Some(VsockSpec { guest_cid: 3 }),
         net: None,
         tap: None,

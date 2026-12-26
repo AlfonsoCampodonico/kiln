@@ -27,3 +27,6 @@ kiln-erofs = { path = "../kiln-erofs" }
 kiln-oci = { path = "../kiln-oci" }
 sha2 = "0.11.0"
 tempfile = "3.27.0"
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+kiln-share = { path = "../kiln-share" }

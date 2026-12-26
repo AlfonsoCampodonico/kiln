@@ -53,6 +53,14 @@ pub struct Vsock(OwnedFd);
 
 impl Vsock {
     pub fn connect(cid: u32, port: u32) -> rustix::io::Result<Self> {
+        // The pod test's host is this machine: a Unix socket per port.
+        #[cfg(test)]
+        if let Some(dir) = std::env::var_os(super::pod::tests::HOST) {
+            let sock = std::os::unix::net::UnixStream::connect(std::path::Path::new(&dir).join(port.to_string()));
+            return sock
+                .map(|s| Self(s.into()))
+                .map_err(|e| Errno::from_io_error(&e).unwrap_or(Errno::IO));
+        }
         let fd = rustix::net::socket_with(AddressFamily::VSOCK, SocketType::STREAM, SocketFlags::CLOEXEC, None)?;
         rustix::net::connect(&fd, &VsockAddr { cid, port })?;
         Ok(Self(fd))
@@ -144,14 +152,15 @@ pub fn reseed_crng(urandom: BorrowedFd<'_>) -> rustix::io::Result<()> {
 
 /// `kill(-1, SIGKILL)`: every process but init. A unit test that got here would
 /// kill every process the test's user may signal, so under `cfg(test)` it
-/// panics instead; a test of `supervise::run` must fail before this point.
+/// panics instead, unless the test is PID 1 of a namespace of its own; a test of
+/// `supervise::run` must fail before this point.
 pub fn kill_all() {
     #[cfg(test)]
-    panic!("kill_all in a unit test would kill every process of the user running it");
-    #[cfg(not(test))]
-    {
-        let _ = rustix::process::kill_process_group(Pid::INIT, Signal::KILL);
-    }
+    assert!(
+        rustix::process::getpid() == Pid::INIT,
+        "kill_all in a unit test would kill every process of the user running it"
+    );
+    let _ = rustix::process::kill_process_group(Pid::INIT, Signal::KILL);
 }
 
 /// Sends `sig` (1..=31) to `pid`; a process that is gone is not an error.

@@ -328,6 +328,7 @@ fn exec(
         process,
         tty: request.tty,
         stdin: request.stdin,
+        container: None,
     };
     // Checked and measured here: what the guest refuses, or what does not fit a frame, would
     // end the run.
@@ -364,7 +365,8 @@ fn exec(
     });
     let result = loop {
         match events.recv() {
-            Ok((_, ExecEvent::Started)) => {}
+            // A run's exec is no container: the guest never says `Oom` of it.
+            Ok((_, ExecEvent::Started | ExecEvent::Oom)) => {}
             Ok((_, ExecEvent::Failed(why))) => break Err(why),
             Ok((_, ExecEvent::Exited(code))) => break Ok(code),
             Err(_) => break Err("the run has ended".into()),

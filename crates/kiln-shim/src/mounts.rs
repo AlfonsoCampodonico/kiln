@@ -1,8 +1,9 @@
 //! The spec's `mounts` under kiln (design §7.2, and the exec and volumes design §5.1). A
 //! VM shares no filesystem with the host, so a mount is something kiln-init already
 //! provides, something the shim translates (the pod's resolv.conf), a kubelet volume
-//! the shim delivers into the guest (files, an `emptyDir`, a tmpfs), or a host path,
-//! which is refused.
+//! the shim delivers into the guest (files, an `emptyDir`, a tmpfs, or for any other
+//! plugin's volume, such as CSI's, the directory itself through the share server), or a
+//! host path, which is refused.
 
 use std::path::PathBuf;
 
@@ -19,13 +20,13 @@ pub enum MountClass {
     Provided,
     /// The pod's resolv.conf, read for the guest's DNS (design §6.5).
     ResolvConf(PathBuf),
-    /// kiln-init writes its own (`/etc/hosts`, `/etc/hostname`).
+    /// kiln-init writes its own (`/etc/hostname`, and `/etc/hosts` without kubelet's).
     Kiln,
-    /// Not delivered, and not worth a warning (the termination log).
+    /// Not delivered (a termination log that is not kubelet's).
     Ignored,
     /// A kubelet volume or a tmpfs, delivered into the guest.
     Volume(Source),
-    /// A host path the guest cannot see: hostPath, CSI and the like.
+    /// A host path that is not a volume of the pod: hostPath.
     Refused,
 }
 
@@ -44,25 +45,27 @@ pub enum Source {
     },
     /// A tmpfs of the OCI spec, with its `size=` when it has one.
     Tmpfs { size: Option<u64> },
+    /// A directory or file of the pod's on the host, served to the guest as it is: a CSI,
+    /// NFS or local volume, the termination log, kubelet's `/etc/hosts`.
+    Share(PathBuf),
+}
+
+/// A volume to deliver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Delivery {
+    pub path: String,
+    pub source: Source,
+    pub read_only: bool,
 }
 
 /// What `check` found.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Checked {
     pub resolv_conf: Option<PathBuf>,
-    /// The volumes to deliver, with their destinations.
-    pub volumes: Vec<(String, Source)>,
+    pub volumes: Vec<Delivery>,
 }
 
-const PROVIDED: [&str; 7] = [
-    "/proc",
-    "/dev",
-    "/dev/pts",
-    "/dev/shm",
-    "/dev/mqueue",
-    "/sys",
-    "/sys/fs/cgroup",
-];
+const PROVIDED: [&str; 6] = ["/proc", "/dev", "/dev/pts", "/dev/mqueue", "/sys", "/sys/fs/cgroup"];
 /// Filesystems the kernel makes, with no host path behind them.
 const KERNEL_FS: [&str; 8] = [
     "proc", "sysfs", "tmpfs", "devpts", "mqueue", "cgroup", "cgroup2", "devtmpfs",
@@ -89,21 +92,24 @@ fn kubelet_path<'a>(source: &'a str, pod_uid: Option<&str>) -> Option<(PathBuf, 
 fn kubelet_volume(source: &str, pod_uid: Option<&str>) -> Option<MountClass> {
     let (pod, parts) = kubelet_path(source, pod_uid)?;
     match parts.as_slice() {
-        ["volumes", plugin, name] => match plugin.strip_prefix("kubernetes.io~")? {
-            p if FILES_PLUGINS.contains(&p) => Some(MountClass::Volume(Source::Files(source.into()))),
-            "empty-dir" => Some(MountClass::Volume(Source::EmptyDir {
+        ["volumes", plugin, name, rest @ ..] => match plugin.strip_prefix("kubernetes.io~") {
+            Some(p) if FILES_PLUGINS.contains(&p) && rest.is_empty() => {
+                Some(MountClass::Volume(Source::Files(source.into())))
+            }
+            Some("empty-dir") if rest.is_empty() => Some(MountClass::Volume(Source::EmptyDir {
                 name: name.to_string(),
                 dir: source.into(),
             })),
-            _ => None,
+            Some(p) if FILES_PLUGINS.contains(&p) || p == "empty-dir" => None,
+            _ => Some(MountClass::Volume(Source::Share(source.into()))),
         },
         ["volume-subpaths", volume, _container, _n] => Some(MountClass::Volume(Source::SubPath {
             pod,
             volume: volume.to_string(),
             source: source.into(),
         })),
-        // A file kubelet writes for the container: the termination log.
-        ["containers", ..] => Some(MountClass::Ignored),
+        // Files kubelet makes for the container: the termination log, and `/etc/hosts`.
+        ["containers", _, _] | ["etc-hosts"] => Some(MountClass::Volume(Source::Share(source.into()))),
         _ => None,
     }
 }
@@ -128,9 +134,12 @@ pub fn classify(m: &Mount, pod_uid: Option<&str>) -> MountClass {
         || m.options.iter().any(|o| o == "bind" || o == "rbind");
     match dest {
         "/etc/resolv.conf" if bind && !source.is_empty() => MountClass::ResolvConf(source.into()),
-        "/etc/hosts" | "/etc/hostname" => MountClass::Kiln,
+        "/etc/hosts" => kubelet_volume(source, pod_uid).unwrap_or(MountClass::Kiln),
+        "/etc/hostname" => MountClass::Kiln,
+        // A memory-backed emptyDir, in place of the pod's own.
+        "/dev/shm" => kubelet_volume(source, pod_uid).unwrap_or(MountClass::Provided),
         d if PROVIDED.contains(&d) => MountClass::Provided,
-        "/dev/termination-log" => MountClass::Ignored,
+        "/dev/termination-log" => kubelet_volume(source, pod_uid).unwrap_or(MountClass::Ignored),
         // kiln-init provides /proc, /sys and /dev; nothing more is mounted there.
         d if ["/proc/", "/sys/", "/dev/"].iter().any(|p| d.starts_with(p)) => MountClass::Refused,
         _ if !bind && m.kind.as_deref() == Some("tmpfs") => MountClass::Volume(Source::Tmpfs {
@@ -148,11 +157,15 @@ pub fn check(spec: &Spec) -> Result<Checked> {
         match classify(m, spec.pod_uid()) {
             MountClass::Provided | MountClass::Kiln | MountClass::Ignored => {}
             MountClass::ResolvConf(p) => out.resolv_conf = Some(p),
-            MountClass::Volume(source) => out.volumes.push((m.destination.clone(), source)),
+            MountClass::Volume(source) => out.volumes.push(Delivery {
+                path: m.destination.clone(),
+                source,
+                read_only: m.options.iter().any(|o| o == "ro"),
+            }),
             MountClass::Refused => {
                 return Err(Error::invalid(format!(
-                    "kiln cannot mount {} into a VM (from {}): host paths, hostPath and CSI volumes are \
-                     not supported",
+                    "kiln cannot mount {} into a VM (from {}): hostPath volumes and other host paths are not \
+                     supported",
                     m.destination,
                     m.source.as_deref().unwrap_or("?")
                 )));
@@ -197,7 +210,18 @@ mod tests {
             ),
             (fs("/run", "tmpfs"), MountClass::Volume(Source::Tmpfs { size: None })),
             (fs("/run/x", "proc"), MountClass::Refused),
-            (bind("/etc/hosts", &format!("{pod}/etc-hosts")), MountClass::Kiln),
+            (
+                bind("/etc/hosts", &format!("{pod}/etc-hosts")),
+                MountClass::Volume(Source::Share(format!("{pod}/etc-hosts").into())),
+            ),
+            (bind("/etc/hosts", "/etc/hosts"), MountClass::Kiln),
+            (
+                bind("/dev/shm", &format!("{pod}/volumes/kubernetes.io~empty-dir/e")),
+                MountClass::Volume(Source::EmptyDir {
+                    name: "e".into(),
+                    dir: format!("{pod}/volumes/kubernetes.io~empty-dir/e").into(),
+                }),
+            ),
             (
                 bind("/etc/hostname", "/var/lib/containerd/x/hostname"),
                 MountClass::Kiln,
@@ -236,8 +260,9 @@ mod tests {
             ),
             (
                 bind("/dev/termination-log", &format!("{pod}/containers/app/5d1c")),
-                MountClass::Ignored,
+                MountClass::Volume(Source::Share(format!("{pod}/containers/app/5d1c").into())),
             ),
+            (bind("/dev/termination-log", "/x"), MountClass::Ignored),
             (
                 bind("/x", &format!("{pod}/volumes/kubernetes.io~configmap/../../etc")),
                 MountClass::Refused,
@@ -252,8 +277,19 @@ mod tests {
             ),
             (
                 bind("/data", &format!("{pod}/volumes/kubernetes.io~csi/pvc-1/mount")),
+                MountClass::Volume(Source::Share(
+                    format!("{pod}/volumes/kubernetes.io~csi/pvc-1/mount").into(),
+                )),
+            ),
+            (
+                bind("/data", &format!("{pod}/volumes/example.com~nfs/share")),
+                MountClass::Volume(Source::Share(format!("{pod}/volumes/example.com~nfs/share").into())),
+            ),
+            (
+                bind("/data", &format!("{pod}/volumes/kubernetes.io~secret/s/..data")),
                 MountClass::Refused,
             ),
+            (bind("/data", &format!("{pod}/plugins/x")), MountClass::Refused),
             (bind("/data", "/srv/data"), MountClass::Refused),
         ];
         for (m, want) in cases {
@@ -283,7 +319,8 @@ mod tests {
         let c = check(&spec).unwrap();
         assert_eq!(c.resolv_conf.as_deref(), Some(std::path::Path::new("/r")));
         assert_eq!(c.volumes.len(), 1);
-        assert_eq!(c.volumes[0].0, "/var/run/secrets/kubernetes.io/serviceaccount");
+        assert_eq!(c.volumes[0].path, "/var/run/secrets/kubernetes.io/serviceaccount");
+        assert!(c.volumes[0].read_only);
     }
 
     #[test]

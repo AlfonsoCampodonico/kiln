@@ -120,6 +120,7 @@ pub fn vm_spec(
         disks,
         vcpus: cpus,
         memory_mib,
+        hotplug_memory_mib: 0,
         vsock: Some(VsockSpec { guest_cid: GUEST_CID }),
         net,
         tap: None,

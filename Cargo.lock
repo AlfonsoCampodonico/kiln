@@ -1504,6 +1504,7 @@ version = "0.1.0"
 dependencies = [
  "kiln-erofs",
  "kiln-proto",
+ "kiln-share",
  "rustix 1.1.5",
  "sha2 0.11.0",
  "signal-hook 0.4.5",
@@ -1559,6 +1560,7 @@ dependencies = [
  "kiln-oci",
  "kiln-proto",
  "kiln-registry",
+ "kiln-share",
  "kiln-store",
  "rustix 1.1.5",
  "serde",
@@ -1571,6 +1573,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiln-share"
+version = "0.1.0"
+dependencies = [
+ "rustix 1.1.5",
+ "tempfile",
+]
+
+[[package]]
 name = "kiln-shim"
 version = "0.1.0"
 dependencies = [
@@ -1579,6 +1589,7 @@ dependencies = [
  "kiln-image",
  "kiln-proto",
  "kiln-run",
+ "kiln-share",
  "kiln-store",
  "log",
  "rustix 1.1.5",
@@ -3186,7 +3197,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "vmkit"
 version = "0.1.0"
-source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=aca11b72b687d3061c843476b156f7db24058929#aca11b72b687d3061c843476b156f7db24058929"
+source = "git+https://github.com/AlfonsoCampodonico/vmkit?rev=81b180d9574a4880955f4dea0a7ca783601522da#81b180d9574a4880955f4dea0a7ca783601522da"
 dependencies = [
  "libc",
  "rustix 1.1.5",

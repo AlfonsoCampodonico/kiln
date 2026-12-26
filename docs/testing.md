@@ -13,6 +13,8 @@ kiln's tests come in tiers. The default tier runs anywhere and needs no network;
 | Docker Hub | `KILN_TEST_DOCKERHUB=1 cargo test --release -p kiln-image --test dockerhub` | Internet, optionally Docker Hub credentials | Converting real Docker Hub images (nightly in `.github/workflows/dockerhub.yml`) |
 | Builders | `KILN_TEST_BUILDERS=buildkit,podman,buildah,potter cargo test -p kiln --test build real_builders` | The builders it names, and access to `KILN_TEST_BUILD_BASE` (default `docker.io/library/alpine:3`); `potter-ns` is potter without KVM. `KILN_TEST_BUILD_RUN=1` also boots each image, which needs what `kiln run` needs | `kiln build` with real builders gives the same files (the default tier uses stand-ins for them) |
 | Boot | `scripts/boot-tests.sh <kernel>` (below) | Linux with KVM, the VMMs, vmkit's sandbox helper | Real guests on both VMMs |
+| Pods | `scripts/shim-e2e.sh` ([kubernetes.md](kubernetes.md#trying-it-with-crictl)) | Linux with KVM, root, containerd 2.2+, crictl, the CNI plugins, erofs-utils 1.8+ | Pods through containerd's CRI and the shim |
+| Pod mode without a VM | `cargo test -p kiln-share`, `cargo test -p kiln-init` as root | Linux, root | The file server's mounts and `kiln-init`'s containers |
 
 Two CI checks guard reproducibility:
 - Golden digests in `crates/kiln-erofs/tests/golden/` are immutable: a pull request may add a new `digests-vN.txt` with a new `kiln_erofs::FORMAT_VERSION`, never change an existing one.

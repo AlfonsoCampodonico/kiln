@@ -7,13 +7,18 @@
 //! with the VM.
 
 mod build;
+mod cgroup;
+mod container;
 mod control;
 mod gate;
 mod identity;
+mod mounts;
+mod pod;
 mod process;
 mod relay;
 mod root;
 mod seal;
+mod share;
 mod storage;
 mod supervise;
 mod suspend;
@@ -63,6 +68,8 @@ enum Event {
     HostClosed,
     /// The host broke the protocol.
     HostError(ProtoError),
+    /// Pod mode: a container or an exec has started, or failed to.
+    Spawned(Box<pod::Spawned>),
 }
 
 /// Runs PID 1. Never returns: the VM ends.
@@ -83,6 +90,10 @@ fn boot() -> Result<()> {
         // `Config::validate` refuses volumes in build mode, so `files` is empty.
         drop(files);
         return build::run(&config, events, &rx);
+    }
+    if config.mode == kiln_proto::Mode::Pod {
+        drop(files);
+        return pod::run(&config, events, &rx);
     }
     enter(3)?;
     let scratch = storage::mount_all(&config)?;

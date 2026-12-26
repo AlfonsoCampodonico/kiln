@@ -146,7 +146,7 @@ impl Volumes {
                     )
                     .context(format!("make {} read-only", v.path))?;
                 }
-                VolumeKind::EmptyDir { name } => {
+                VolumeKind::EmptyDir { name, .. } => {
                     let pod = self
                         .pod
                         .as_ref()
@@ -166,7 +166,7 @@ impl Volumes {
                     let root = staging.attach(mount, "pod")?;
                     mount_bind(root.join(name), dest).context(format!("mount the emptyDir {name}"))?;
                 }
-                VolumeKind::Tmpfs { size_bytes } => {
+                VolumeKind::Tmpfs { size_bytes, .. } => {
                     mkdir_all(dest)?;
                     let data = match size_bytes {
                         Some(n) => format!("mode=0777,size={n}"),
@@ -182,6 +182,7 @@ impl Volumes {
                     )
                     .context(format!("mount a tmpfs on {}", v.path))?;
                 }
+                VolumeKind::Share { .. } => unreachable!("Config::validate leaves shares to pod mode"),
             }
         }
         Ok(())

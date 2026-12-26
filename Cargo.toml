@@ -6,10 +6,10 @@ members = ["crates/*"]
 # vmkit with the runtime egress gate (`Vm::set_egress`, build mode's per-step egress), on vmkit
 # main after TapAttach (vmkit PR #13, kiln's containerd shim), guest IPv6 egress (vmkit PR #12)
 # snapshot, restore and lazy restore (vmkit PR #11), and dropping invalid packets from pasta,
-# which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18), and swapping a running
-# VM's disks (vmkit PR #21, warm build VMs).
+# which cut the guest's connections on Linux 7.0 hosts (vmkit PR #18), and memory hotplug,
+# which resizes a pod's VM (vmkit PR #22), and swapping a running VM's disks (vmkit PR #21, warm build VMs).
 [workspace.dependencies]
-vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "aca11b72b687d3061c843476b156f7db24058929" }
+vmkit = { git = "https://github.com/AlfonsoCampodonico/vmkit", rev = "81b180d9574a4880955f4dea0a7ca783601522da" }
 
 [workspace.package]
 edition = "2024"

@@ -29,6 +29,9 @@ pub struct Volume {
     /// Where it is mounted, absolute in the container's root.
     pub path: String,
     pub kind: VolumeKind,
+    /// Mounted read-only (files volumes always are). Pod mode only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,12 +43,27 @@ pub enum VolumeKind {
         #[serde(default, skip_serializing_if = "is_false")]
         file: bool,
     },
-    /// The directory `name` on the pod disk (`Config.pod_disk`).
-    EmptyDir { name: String },
+    /// The directory `name` on the pod disk (`Config.pod_disk`), or in pod mode on the
+    /// scratch disk, shared by the pod's containers. With `sub_path`, a part of it.
+    EmptyDir {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sub_path: Option<String>,
+    },
     /// A fresh tmpfs (`emptyDir` with `medium: Memory`, or an OCI tmpfs mount).
     Tmpfs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         size_bytes: Option<u64>,
+        /// Pod mode: one tmpfs for every container of the pod that names it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
+    /// Pod mode: a host directory, served on [`crate::port::SHARE`]. With `file`, the
+    /// share's one file `0`, mounted onto `path`.
+    Share {
+        share: u32,
+        #[serde(default, skip_serializing_if = "is_false")]
+        file: bool,
     },
 }
 
@@ -160,19 +178,51 @@ fn check_components(rest: &str) -> bool {
             .all(|c| !c.is_empty() && c != "." && c != ".." && c.len() <= 255)
 }
 
+/// The name of a volume the pod's containers share: one plain path component.
+fn check_name(name: &str) -> Result<()> {
+    if name.contains('/') || check_relative_path("Config", name).is_err() {
+        return Err(invalid("Config", format!("volume name {name:?}")));
+    }
+    Ok(())
+}
+
+/// What Kubernetes mounts under `/dev`: a memory-backed emptyDir in place of `/dev/shm`,
+/// and the termination message's file. Pod mode only.
+pub const DEV_VOLUMES: [&str; 2] = ["/dev/shm", "/dev/termination-log"];
+
 impl Volume {
+    /// 4 for what only pod mode has, else 1.
+    pub fn required_version(&self) -> u32 {
+        let pod = self.read_only
+            || DEV_VOLUMES.contains(&self.path.as_str())
+            || match &self.kind {
+                VolumeKind::Files { .. } => false,
+                VolumeKind::EmptyDir { sub_path, .. } => sub_path.is_some(),
+                VolumeKind::Tmpfs { name, .. } => name.is_some(),
+                VolumeKind::Share { .. } => true,
+            };
+        if pod { crate::POD_VERSION } else { 1 }
+    }
+
     pub fn validate(&self) -> Result<()> {
-        check_absolute_path("Config", &self.path)?;
+        if !DEV_VOLUMES.contains(&self.path.as_str()) {
+            check_absolute_path("Config", &self.path)?;
+        }
         match &self.kind {
             VolumeKind::Files { .. } => Ok(()),
-            VolumeKind::EmptyDir { name } => {
-                if name.contains('/') || check_relative_path("Config", name).is_err() {
-                    return Err(invalid("Config", format!("emptyDir name {name:?}")));
+            VolumeKind::EmptyDir { name, sub_path } => {
+                check_name(name)?;
+                match sub_path {
+                    Some(p) => check_relative_path("Config", p),
+                    None => Ok(()),
                 }
-                Ok(())
             }
-            VolumeKind::Tmpfs { size_bytes: Some(0) } => Err(invalid("Config", "a tmpfs of 0 bytes")),
+            VolumeKind::Tmpfs {
+                size_bytes: Some(0), ..
+            } => Err(invalid("Config", "a tmpfs of 0 bytes")),
+            VolumeKind::Tmpfs { name: Some(name), .. } => check_name(name),
             VolumeKind::Tmpfs { .. } => Ok(()),
+            VolumeKind::Share { share, .. } => crate::exec::check_id("Config", *share),
         }
     }
 }
@@ -272,16 +322,26 @@ mod tests {
             (VolumeKind::Files { file: false }, r#"{"files":{}}"#),
             (VolumeKind::Files { file: true }, r#"{"files":{"file":true}}"#),
             (
-                VolumeKind::EmptyDir { name: "cache".into() },
+                VolumeKind::EmptyDir {
+                    name: "cache".into(),
+                    sub_path: None,
+                },
                 r#"{"emptyDir":{"name":"cache"}}"#,
             ),
             (
                 VolumeKind::Tmpfs {
                     size_bytes: Some(1 << 20),
+                    name: None,
                 },
                 r#"{"tmpfs":{"sizeBytes":1048576}}"#,
             ),
-            (VolumeKind::Tmpfs { size_bytes: None }, r#"{"tmpfs":{}}"#),
+            (
+                VolumeKind::Tmpfs {
+                    size_bytes: None,
+                    name: None,
+                },
+                r#"{"tmpfs":{}}"#,
+            ),
         ];
         for (kind, json) in cases {
             assert_eq!(serde_json::to_string(&kind).unwrap(), json);
@@ -323,11 +383,38 @@ mod tests {
         let v = |kind| Volume {
             path: "/x".into(),
             kind,
+            read_only: false,
         };
-        assert!(v(VolumeKind::EmptyDir { name: "a/b".into() }).validate().is_err());
-        assert!(v(VolumeKind::EmptyDir { name: "..x".into() }).validate().is_err());
-        assert!(v(VolumeKind::Tmpfs { size_bytes: Some(0) }).validate().is_err());
-        v(VolumeKind::EmptyDir { name: "e".into() }).validate().unwrap();
+        assert!(
+            v(VolumeKind::EmptyDir {
+                name: "a/b".into(),
+                sub_path: None
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            v(VolumeKind::EmptyDir {
+                name: "..x".into(),
+                sub_path: None
+            })
+            .validate()
+            .is_err()
+        );
+        assert!(
+            v(VolumeKind::Tmpfs {
+                size_bytes: Some(0),
+                name: None
+            })
+            .validate()
+            .is_err()
+        );
+        v(VolumeKind::EmptyDir {
+            name: "e".into(),
+            sub_path: None,
+        })
+        .validate()
+        .unwrap();
     }
 
     #[test]

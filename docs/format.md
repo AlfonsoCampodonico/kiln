@@ -390,7 +390,7 @@ It is untrusted, like the rest of the bundle, and names no host path. In the sna
 
 ## Control protocol
 
-This section defines versions 1 to 4. Version 2 adds `Config.services`, `Config.readyTimeoutMs` and `Exited.service`, and widens `Config.shutdownGraceSecs` to the stop that follows a process's exit, and nothing else; version 3 adds build mode (`Config.mode`, `Config.disks`, `Config.sourceDateEpoch`, `RunStep`, `Finish`, `StepExited`, `StepSealed`, below) and nothing else; version 4 adds suspending the guest for a snapshot (`Suspend`, `Suspended`, `Reconnect`, `Resume`, below) and nothing else; a version adds message types, optional fields and values, and never changes what an earlier version defines (spec §9.8).
+This section defines versions 1 to 5. Version 2 adds `Config.services`, `Config.readyTimeoutMs` and `Exited.service`, and widens `Config.shutdownGraceSecs` to the stop that follows a process's exit, and nothing else; version 3 adds build mode (`Config.mode`, `Config.disks`, `Config.sourceDateEpoch`, `RunStep`, `Finish`, `StepExited`, `StepSealed`, below) and nothing else; version 4 adds suspending the guest for a snapshot (`Suspend`, `Suspended`, `Reconnect`, `Resume`, below) and nothing else; version 5 adds pod mode (`Config.mode` `"pod"`, types 21 to 25, vsock port 1030, `ExecExited.oom`, and fields of volumes and execs, below) and nothing else; a version adds message types, optional fields and values, and never changes what an earlier version defines (spec §9.8).
 
 Version 1 was frozen at the first `kiln-init` release. It includes what the kiln-shim exec and volumes work added before any release (spec §9.8): the exec message types 10 to 16, vsock port 1029, `Config.volumes` and `Config.podDisk`, and `Config.network.search`, `options` and `ipv6`. Those are specified for now by `docs/superpowers/specs/2026-10-30-kiln-shim-exec-volumes-design.md` (and the IPv6 design, `docs/superpowers/specs/2026-10-21-guest-ipv6.md`), not in the tables below.
 
@@ -416,7 +416,7 @@ A frame is a `u32` little-endian length, then a `u8` message type, then the payl
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
-| 1 | `Hello` | guest → host | `{"protocol": 4}`: the highest protocol version the guest implements, at least 1. |
+| 1 | `Hello` | guest → host | `{"protocol": 5}`: the highest protocol version the guest implements, at least 1. |
 | 2 | `Config` | host → guest | The run's configuration (below). |
 | 3 | `Stage` | guest → host | `{"n": 3}`: init entered stage `n` (1–7). Sent for stages 3 to 7; stages 1 and 2 precede it. |
 | 4 | `Running` | guest → host | `{}`: the main process started (after every service was ready). |
@@ -429,12 +429,17 @@ A frame is a `u32` little-endian length, then a `u8` message type, then the payl
 | 18 | `Finish` | host → guest | Version 3, build mode: `{}`; the build is over, sync and end the VM. |
 | 19 | `StepExited` | guest → host | Version 3, build mode: `{"id": 1, "code": 0}` or `{"id": 1, "signal": 9}`: the step's command ended (exactly one of `code` 0–255 and `signal` 1–64) and its output reached EOF. |
 | 20 | `StepSealed` | guest → host | Version 3, build mode: `{"id": 1, "offset": 0, "len": 8192, "sha256": "<64 lowercase hex>", "entries": 5}` (below). |
+| 21 | `ContainerStart` | host → guest | Version 5, pod mode: start a container (below). |
+| 22 | `ContainerUpdate` | host → guest | Version 5, pod mode: `{"id": 1, "limits": {…}, "cpus": 2}`: change a running container's limits, and have at least this many vCPUs online. |
+| 23 | `ContainerUpdated` | guest → host | Version 5, pod mode: `{"id": 1}`, the answer to `ContainerUpdate`, with an `error` (untrusted text) when it failed. |
+| 24 | `StatsRequest` | host → guest | Version 5, pod mode: `{"id": 1}`. |
+| 25 | `Stats` | guest → host | Version 5, pod mode: `{"id": 1, "usage": {…}}`, the answer to `StatsRequest`: the container's cgroup counters (`cpuUsageUs`, `memoryBytes`, …), without `usage` when it isn't running. |
 | 26 | `Suspend` | host → guest | Version 4: `{}`; close every connection, a snapshot may follow, then connect again (below). |
 | 27 | `Suspended` | guest → host | Version 4: `{}`; the guest's output is parked. The last message on its connection. |
-| 28 | `Reconnect` | guest → host | Version 4: `{"protocol": 4}`: the first message on a new control connection after `Suspended`. |
+| 28 | `Reconnect` | guest → host | Version 4: `{"protocol": 5}`: the guest's version again, the first message on a new control connection after `Suspended`. |
 | 29 | `Resume` | host → guest | Version 4: the answer to `Reconnect`: `{"hostname": "…", "unixSecs": 1766678400, "unixNanos": 0, "entropy": "<base64>"}`. `hostname` as in `Config`; `unixSecs` at most 9000000000 and `unixNanos` below 1000000000, the wall clock; `entropy` exactly 64 random bytes. |
 
-Types 10 to 16 are version 1's exec and file messages (above). Build mode's types follow them. Types 21 to 25 are reserved.
+Types 10 to 16 are version 1's exec and file messages (above). Build mode's types follow them. 
 
 `Config` (camelCase keys; optional fields are omitted when unset, and a reader also accepts `null` for them):
 
@@ -465,7 +470,7 @@ The whole `Config` is one frame, and a frame is at most 65536 bytes including th
 
 1. The guest connects port 1024 and sends `Hello`. The host answers the first `Hello` with `Config`, once per VM.
    - **Versions.**
-     - A host supports every version from 1 to its own (4). A `Hello` naming a higher version is a violation, so a version 1 host refuses a version 2 `kiln-init`. That is by design: `kiln run` is to boot the `kiln-init` pinned to it (spec §8.1), the two shipping together. Until kiln pins a released `kiln-init`, every run names one with `--init`, so mixed versions are expected, and this gate handles them.
+     - A host supports every version from 1 to its own (5). A `Hello` naming a higher version is a violation, so a version 1 host refuses a version 2 `kiln-init`. That is by design: `kiln run` is to boot the `kiln-init` pinned to it (spec §8.1), the two shipping together. Until kiln pins a released `kiln-init`, every run names one with `--init`, so mixed versions are expected, and this gate handles them.
      - The host sends only what the guest's version defines. When the run has services (they need version 2) and the guest speaks version 1, or the VM is a build VM (version 3) and the guest speaks an earlier version, the host sends no `Config`, kills the VM and reports 125 with an error naming the version required. The exec and volume additions of version 1 are not gated on the guest's version.
      - A guest may use only what its version defines: `Exited.service` from a version 1 guest, or naming a service the run does not have, is a violation.
      - The guest decodes strictly, so a version 1 `kiln-init` refuses a version 2 field (`InitFailed` at stage 2).
@@ -473,6 +478,13 @@ The whole `Config` is one frame, and a frame is at most 65536 bytes including th
 2. The guest sends `Stage` for stages 3 to 7, `Running` once the main process has started, then `Exited`, or `InitFailed` at any point. The host sends `Shutdown`, `Signal` and `WindowSize` at any time after `Config`.
 
 The host checks the order of the guest's messages: `Stage` numbers strictly increase (gaps allowed) and only stages 3 to 6 come before `Running`; `Running` comes once, at stage 6; `Stage 7` comes only after `Running`; `Exited` only at stage 7; `InitFailed` once, anywhere after `Hello`, naming a stage no earlier than the last one reported (`Running` counts as stage 7). Nothing may follow `Exited`; anything after `InitFailed` is ignored, so the failure is what is reported.
+
+**Pods (version 5, pod mode).** The VM runs a pod's containers, each started by a message. `Config.process` is empty, `Config.layers` are the first container's, and there is no `podDisk`: volumes named `emptyDir` live on the scratch disk.
+1. The guest sends `Running` once it can start containers. The host then sends `ContainerStart`: `id`, `process`, `privileges` (`capabilities`, the bounding set as a bit mask; `noNewPrivileges`; `groups`), `layers` (`{"disks": {}}`, or `{"share": {"share": 1, "count": 3}}` for erofs files), `volumes` and `firstVolume` (the `FileUpdate` index of the first of them), `limits` (`memoryBytes`, `cpuQuota`, `cpuWeight`, `pids`, `oomGroup`, each optional), `cpus`, `podPids`, `tty` and `stdin`.
+2. From there a container is an exec with that `id`: `ExecStarted` or `ExecFailed` answers, `ExecSignal` and `ExecWindowSize` reach it, its streams use port 1029, and `ExecExited` ends it, with `oom` when the kernel killed in it for want of memory. `ExecStart.container` names the container that an exec joins. At most 256 containers and execs run at once.
+3. The guest answers `ContainerUpdate` and `StatsRequest` in the order they were sent. An answer to nothing is a violation, as is any of types 21 to 25 outside pod mode.
+4. For each share (a volume of kind `share`, or layers) the guest connects port 1030, sends the share's id as a `u32` little-endian, and speaks FUSE as the kernel does on `/dev/fuse`, the host being the server.
+5. `Shutdown` stops every container; the guest then sends `Exited` with code 0. `Suspend` is not allowed.
 
 **Suspend and resume (version 4, run mode).** A restored VM's vsock connections are dead, and one of the VMMs never tells the guest. So the guest closes them before a snapshot, and the source and every copy resume in the same way:
 1. The host may send `Suspend` after `Running`, when no exec runs, the run has neither `interactive` nor `tty`, and the guest speaks version 4 or later. It first stops accepting connections on every port.

@@ -68,14 +68,14 @@ pub struct Spawned {
 
 /// A process's stdio once set up: the child's ends, the relays carrying them to the
 /// host, and the pty master in `tty` mode.
-struct Ends {
+pub(super) struct Ends {
     /// The stdin pipe's read end with `interactive`, or the pty slave; else `/dev/null`.
-    stdin: Option<File>,
+    pub stdin: Option<File>,
     /// The stdout and stderr pipes' write ends, or the pty slave twice.
-    stdout: File,
-    stderr: File,
-    outputs: Vec<JoinHandle<()>>,
-    master: Option<OwnedFd>,
+    pub stdout: File,
+    pub stderr: File,
+    pub outputs: Vec<JoinHandle<()>>,
+    pub master: Option<OwnedFd>,
 }
 
 /// How long a readiness check waits between attempts, at most.
@@ -112,7 +112,14 @@ pub fn start(config: &Config, config_at: Instant, events: Sender<Event>) -> Resu
     } else {
         Some(Gate::new()?)
     };
-    let ends = stdio(config.tty, config.interactive, &identity, &main, gate.as_ref())?;
+    let ends = stdio(
+        config.tty,
+        config.interactive,
+        &identity,
+        &guest_pty,
+        &main,
+        gate.as_ref(),
+    )?;
     // A service running as another user must be able to reopen its stdout and
     // stderr (`/dev/stdout`) as the main process can.
     if config.tty.is_none() && service_ids.iter().any(|id| id.uid != identity.uid) {
@@ -222,7 +229,7 @@ pub fn exec(config: &Config, e: &ExecStart) -> Result<Spawned> {
         stderr,
         outputs,
         master,
-    } = stdio(e.tty, e.stdin, &identity, &open, None)?;
+    } = stdio(e.tty, e.stdin, &identity, &guest_pty, &open, None)?;
     let child = (
         stdin.map_or_else(Stdio::null, Stdio::from),
         stdout.into(),
@@ -243,20 +250,27 @@ fn create_workdir<'a>(process: &'a Process, what: &str) -> Result<&'a str> {
     Ok(workdir)
 }
 
-/// Sets up stdio for a process on the connections `connect` opens: a pty with
-/// `tty`, else pipes (stdin a pipe only with `interactive`). With `gate`, which only the
-/// main process has, the output relays can be parked.
-fn stdio(
+/// Sets up stdio for a process on the connections `connect` opens: a pty (`pty` opens
+/// its master) with `tty`, else pipes (stdin a pipe only with `interactive`). With `gate`,
+/// which only the main process has, the output relays can be parked.
+pub(super) fn stdio(
     tty: Option<WindowSize>,
     interactive: bool,
     id: &Identity,
+    pty: &dyn Fn() -> Result<OwnedFd>,
     connect: &dyn Fn(ExecStream) -> Result<Vsock>,
     gate: Option<&Arc<Gate>>,
 ) -> Result<Ends> {
     match tty {
-        Some(size) => pty_stdio(size, id, connect),
+        Some(size) => pty_stdio(size, id, pty()?, connect),
         None => pipe_stdio(interactive, id, connect, gate),
     }
+}
+
+/// A pty from the guest's own `/dev/ptmx`.
+fn guest_pty() -> Result<OwnedFd> {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    rustix::pty::openpt(flags).context("open /dev/ptmx")
 }
 
 /// The pty slave under `-t` opened anew, write-only and never as a controlling
@@ -471,10 +485,14 @@ fn pipe_stdio(
     })
 }
 
-/// A pty from the guest's devpts, relayed to port 1028; its slave is the child's stdio.
-fn pty_stdio(size: WindowSize, id: &Identity, connect: &dyn Fn(ExecStream) -> Result<Vsock>) -> Result<Ends> {
+/// A pty, relayed to port 1028; its slave is the child's stdio.
+fn pty_stdio(
+    size: WindowSize,
+    id: &Identity,
+    master: OwnedFd,
+    connect: &dyn Fn(ExecStream) -> Result<Vsock>,
+) -> Result<Ends> {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-    let master = rustix::pty::openpt(flags).context("open /dev/ptmx")?;
     rustix::pty::grantpt(&master).context("grantpt")?;
     rustix::pty::unlockpt(&master).context("unlockpt")?;
     set_window_size(&master, size)?;
